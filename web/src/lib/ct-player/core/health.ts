@@ -87,7 +87,7 @@ export class HealthMonitor {
     if (!this.isOpen) return;
     if (this.isHidden()) return;
     const last = this.lastFrameAt ?? this.now();
-    if (!this.stalled && this.now() - last >= this.stallMs) {
+    if (this.onStall && !this.stalled && this.now() - last >= this.stallMs) {
       this.stalled = true;
       log.warn(`stall detected: no frames for ${this.now() - last}ms`);
       this.onStall?.();
