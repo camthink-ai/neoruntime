@@ -157,7 +157,8 @@ export type WorkerCommand =
       adapter: AdapterDescriptor;
       reconnect?: Partial<ReconnectPolicy>;
     }
-  | { cmd: 'disconnect' };
+  | { cmd: 'disconnect' }
+  | { cmd: 'reconnect-stalled' };
 
 export type WorkerEvent =
   | { ev: 'status'; status: TransportStatus }

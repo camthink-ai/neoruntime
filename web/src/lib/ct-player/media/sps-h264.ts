@@ -1,7 +1,7 @@
 // @ts-nocheck
 /**
- * H.264 SPS 解析（Exp-Golomb）：分辨率与 codec string。
- * 移植自底座项目并保持容错语义：解析失败时由调用者决定回退默认值。
+ * H.264 SPS parsing (Exp-Golomb): resolution and codec string.
+ * Ported from the base project and maintaining fault-tolerant semantics: it is up to the caller to fallback to default values when parsing fails.
  */
 
 class BitReader {
@@ -30,7 +30,7 @@ class BitReader {
   }
 }
 
-/** 宏块对齐的编码尺寸（未裁剪）。 */
+/** Macroblock aligned encoding size (uncropped). */
 export function parseH264SpsCodedSize(sps: Uint8Array): { width: number; height: number } | null {
   try {
     if (sps.length < 5) return null;
@@ -89,7 +89,7 @@ export function parseH264SpsCodedSize(sps: Uint8Array): { width: number; height:
   }
 }
 
-/** 从 SPS 生成 avc1 codec string（含 profile/compat/level）。 */
+/** Generate avc1 codec string (including profile/compat/level) from SPS. */
 export function h264CodecString(sps: Uint8Array): string {
   if (sps.length < 4) return 'avc1.42E01E';
   const hex = (v: number) => v.toString(16).padStart(2, '0');

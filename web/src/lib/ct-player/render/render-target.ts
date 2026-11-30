@@ -1,6 +1,6 @@
 /**
- * RenderTargetManager：video + canvas 双元素共存（技术切换不黑屏，底座项目验证的做法）。
- * MSE 管道显示 <video>；WebCodecs/WASM 管道显示 <canvas>。
+ * RenderTargetManager: video + canvas dual elements coexist (technical switching does not black screen, base project verification method).
+ * The MSE pipeline displays <video>; the WebCodecs/WASM pipeline displays <canvas>.
  */
 
 import { createLogger } from '../shared/log';
@@ -18,7 +18,7 @@ export interface ContentRect {
 }
 
 export interface RenderTargetOptions {
-  /** 'contain'（默认）| 'cover' */
+  /** 'contain' (default) | 'cover' */
   objectFit?: 'contain' | 'cover';
 }
 
@@ -29,7 +29,7 @@ export class RenderTargetManager {
   private canvasContext: '2d' | 'webgl' | null = null;
   private activeSurface: SurfaceKind | null = null;
   private objectFit: 'contain' | 'cover';
-  /** 记录我们创建的元素以便销毁时移除 */
+  /** Record the elements we created so they can be removed when destroyed */
   private ownedElements: HTMLElement[] = [];
   private externalVideo: HTMLVideoElement | null = null;
   private classObserver: MutationObserver | null = null;
@@ -97,7 +97,7 @@ export class RenderTargetManager {
     return this.video;
   }
 
-  /** 运行时切换填充模式；自建 video 更新内联样式，外部 video 由宿主样式控制。 */
+  /** Switch the fill mode at runtime; the self-built video updates the inline style, and the external video is controlled by the host style. */
   setObjectFit(fit: 'contain' | 'cover'): void {
     this.objectFit = fit;
     if (this.video && !this.externalVideo) this.video.style.objectFit = fit;
@@ -118,7 +118,7 @@ export class RenderTargetManager {
     return this.canvas;
   }
 
-  /** 切换显示面（管道初始化时调用）。 */
+  /** Switch the display surface (called when the pipeline is initialized). */
   useSurface(kind: SurfaceKind | null): void {
     this.ensureElements();
     if (kind === this.activeSurface) return;
@@ -133,7 +133,7 @@ export class RenderTargetManager {
     this.contentRect = rect;
   }
 
-  /** 截图（video 面走临时 canvas 抓帧；canvas 面按内容矩形裁剪后 toBlob）。 */
+  /** Screenshot (temporary canvas frame capture on the video surface; toBlob after the canvas surface is cropped according to the content rectangle). */
   async snapshot(): Promise<Blob> {
     if (this.activeSurface === 'canvas' && this.canvas && this.canvas.width > 0) {
       const canvas = this.canvas;
@@ -159,7 +159,7 @@ export class RenderTargetManager {
       throw new Error('no rendered frame available');
     }
     const c = document.createElement('canvas');
-    // 注意宏块对齐：编码分辨率可能是 1088，videoWidth 已是裁剪后的显示尺寸
+    // Pay attention to macroblock alignment: the encoding resolution may be 1088, and videoWidth is already the cropped display size
     c.width = video.videoWidth;
     c.height = video.videoHeight;
     c.getContext('2d')?.drawImage(video, 0, 0, c.width, c.height);

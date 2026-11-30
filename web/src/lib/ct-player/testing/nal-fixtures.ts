@@ -1,8 +1,8 @@
-/** 测试夹具：构造带真实头字节的 AnnexB NALU。 */
+/** Test fixture: Construct AnnexB NALU with real header bytes. */
 
 export const SC4 = [0, 0, 0, 1];
 
-/** h264 NAL 头：forbidden(1)=0, nal_ref_idc(2), type(5) */
+/** h264 NAL header: forbidden(1)=0, nal_ref_idc(2), type(5) */
 const H264_HEADERS: Record<number, number> = {
   1: 0x41, // non-IDR slice (ref_idc=2)
   5: 0x65, // IDR (ref_idc=3)
@@ -17,7 +17,7 @@ export function h264Nal(type: number, payload: number[] = [0x11, 0x22, 0x33]): U
   return new Uint8Array([...SC4, header, ...payload]);
 }
 
-/** h265 NAL 头：forbidden(1)=0, type(6), layer(6)+tid(3)=0x01 */
+/** h265 NAL header: forbidden(1)=0, type(6), layer(6)+tid(3)=0x01 */
 export function h265Nal(type: number, payload: number[] = [0x11, 0x22]): Uint8Array {
   return new Uint8Array([...SC4, type << 1, 0x01, ...payload]);
 }

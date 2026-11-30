@@ -1,32 +1,32 @@
 /**
- * WASM 解码内核 Worker（经典 worker：Emscripten 胶水需要 importScripts）。
+ * WASM decoding kernel Worker (classic worker: Emscripten glue requires importScripts).
  *
- * 内核 ABI（当前随包分发的自建 FFmpeg 7.1 内核；构建管线见 docs/WASM-KERNEL.md）：
+ * Kernel ABI (self-built FFmpeg 7.1 kernel currently distributed with the package; see docs/WASM-KERNEL.md for the build pipeline):
  *   FFMpegContextCreate(width, height, codetype 0=h264/3=h265)
- *   Decode(handle, ptr, size) → 同步触发全局
- *     thread_callback(yPtr, uPtr, vPtr, w, h, strideY, strideC, pts90k)   平面指针、stride 与输出画面 PTS
- *     thread_callback(dataPtr, w, h)                              旧内核：已打包连续 YUV
- *   FFMpegSetThreads(n)（仅 decoder-mt）→ Create 前 slice threading 线程数
+ * Decode(handle, ptr, size) → synchronize trigger global
+ * thread_callback(yPtr, uPtr, vPtr, w, h, strideY, strideC, pts90k) plane pointer, stride and output screen PTS
+ * thread_callback(dataPtr, w, h) Old kernel: packed continuous YUV
+ * FFMpegSetThreads(n) (decoder-mt only) → Number of slice threading threads before Create
  *   FFMpegContextDestroy(handle) / av_malloc / av_free
  *
- * 双内核：configure 带 threads>1 且 SharedArrayBuffer 可用（页面跨域隔离）时
- * 加载 decoder-mt（pthread + slice threading），否则回退 decoder（单线程）。
+ * Dual core: configure with threads>1 and SharedArrayBuffer available (page cross-domain isolation)
+ * Load decoder-mt (pthread + slice threading), otherwise fall back to decoder (single thread).
  *
- * 输出优化：worker 对每个平面只做一次行拷贝（源带 stride 对齐，目标紧致排列）
- * 直接写入 transferable 缓冲；旧实现为 glue 打包 + worker 再合并的双份全帧拷贝。
+ * Output optimization: worker only does one row copy for each plane (source with stride alignment, target with compact arrangement)
+ * Write directly to the transferable buffer; the old implementation is a double full-frame copy of glue packaging + worker re-merging.
  */
 
 /* eslint-disable no-undef */
 
-// 资产版本（与 kernel-client.ts 的 KERNEL_VERSION 保持同步，升级时防旧缓存）
+// Asset version (synchronized with KERNEL_VERSION of kernel-client.ts, to prevent old cache when upgrading)
 var ASSET_VER = '1.3.0';
 
-/* pthread 委派：decoder-mt 胶水以 new Worker(<本脚本URL>, {name:'em-pthread'})
- * 再入本文件充当 pthread 池 worker——此时只加载同一份胶水，由胶水的
- * ENVIRONMENT_IS_PTHREAD 分支接管 onmessage；下方命令协议绝不能安装
- * （否则池 worker 装上本协议，emscripten 的池握手（cmd:1/3）永不完成 = 死锁）。 */
+/* pthread delegation: decoder-mt glue with new Worker(<this script URL>, {name:'em-pthread'})
+ * Re-enter this file to act as a pthread pool worker - at this time, only the same glue is loaded, and the glue is
+ * ENVIRONMENT_IS_PTHREAD branch takes over onmessage; the following command protocol must not be installed
+ * (Otherwise the pool worker installs this protocol and emscripten's pool handshake (cmd:1/3) never completes = deadlock). */
 if (self.name === 'em-pthread') {
-  // 崩溃诊断：池 worker 内的未捕获错误默认丢失堆栈，转发到 console（--enable-logging 可见）
+  // Crash diagnosis: Uncaught errors within pool workers lose the stack by default and are forwarded to the console (visible with --enable-logging)
   self.addEventListener('error', function (ev) {
     console.error('PTHREAD_CRASH', String((ev.error && ev.error.stack) || ev.message || ev));
   });
@@ -37,18 +37,18 @@ if (self.name === 'em-pthread') {
 var pendingSeq = 0;
 var frameCallback = null;
 var ready = false;
-var pending = []; // runtime 异步初始化：postRun 前缓存的 configure/decode
-var baseUrl = ''; // 'load' 时记录，首次 configure 按线程需求选内核
-var kernelKind = ''; // '' 未加载 / 'st' / 'mt'
+var pending = []; // Runtime asynchronous initialization: configure/decode cached before postRun
+var baseUrl = ''; // Recorded during 'load', the first time configure selects the kernel according to thread requirements
+var kernelKind = ''; // '' not loaded / 'st' / 'mt'
 var threadsWanted = 0;
 
-// YUV 缓冲回收池：主线程画完帧后把 transferable 缓冲寄回复用，
-// 消除 ~1.4MB/帧（720p）的持续分配 → 主线程/worker 的 GC 压力是背压误触发的主因之一。
-// 按字节数匹配（分辨率变化后旧缓冲自然淘汰），池深封顶防常驻内存。
+// YUV buffer recycling pool: After the main thread finishes drawing the frame, the transferable buffer is sent back for use.
+// Eliminate ~1.4MB/frame (720p) sustained allocation → GC pressure on the main thread/worker is one of the main causes of backpressure false triggers.
+// Match by byte count (old buffers are naturally eliminated after the resolution changes), and the pool depth is capped to prevent permanent memory.
 var YUV_POOL_MAX = 8;
 var yuvPool = [];
 
-/** 逐行拷贝一个平面进合并缓冲（源行距 stride 含对齐填充，目标按紧致宽度排列）。 */
+/** Copy a plane line by line into the merge buffer (source line spacing stride includes alignment padding, destination is arranged by compact width). */
 function copyPlaneRows(dst, dstOff, srcPtr, w, h, stride) {
   var heap = self.HEAPU8;
   for (var row = 0; row < h; row++) {
@@ -58,8 +58,8 @@ function copyPlaneRows(dst, dstOff, srcPtr, w, h, stride) {
   }
 }
 
-// 全局输出回调：由内核胶水内联调用（平面数据仅在本回调执行期间有效）。
-// 两种 ABI 按位置区分：新内核 7 参平面指针 + stride；旧内核 3 参 (dataPtr, w, h)。
+// Global output callback: called inline by kernel glue (flat data is only valid during the execution of this callback).
+// The two ABIs are distinguished by position: the new kernel has 7 parameters, plane pointer + stride; the old kernel has 3 parameters (dataPtr, w, h).
 self.kernel_frame_out = function () {
   if (!frameCallback) return;
   var width, height, yLen, uvLen, merged;
@@ -73,7 +73,7 @@ self.kernel_frame_out = function () {
     copyPlaneRows(merged, yLen, arguments[1], width >> 1, height >> 1, arguments[6]);
     copyPlaneRows(merged, yLen + uvLen, arguments[2], width >> 1, height >> 1, arguments[6]);
   } else {
-    // 旧 ABI：arguments = (dataPtr, width, height)，dataPtr 已是连续打包 YUV
+    // Old ABI: arguments = (dataPtr, width, height), dataPtr is already a continuous packed YUV
     width = arguments[1];
     height = arguments[2];
     yLen = width * height;
@@ -86,7 +86,7 @@ self.kernel_frame_out = function () {
   frameCallback(merged, width, height, pendingSeq, arguments.length >= 8 ? arguments[7] : -1);
 };
 
-/** 取一个输出缓冲：优先从回收池取同尺寸的，否则新分配。 */
+/** Get an output buffer: take the same size from the recycling pool first, otherwise allocate it newly. */
 function takeBuffer(total) {
   for (var i = 0; i < yuvPool.length; i++) {
     if (yuvPool[i].byteLength === total) return new Uint8Array(yuvPool.splice(i, 1)[0]);
@@ -94,8 +94,8 @@ function takeBuffer(total) {
   return new Uint8Array(total);
 }
 
-// Module/HEAPU8 由胶水经 importScripts 挂到全局（self.Module / self.HEAPU8）；
-// IIFE 内不得再声明同名 var 遮蔽，全部经 self.* 访问。
+// Module/HEAPU8 is linked to the global (self.Module / self.HEAPU8) from glue via importScripts;
+// The var mask with the same name cannot be declared in IIFE anymore, and all are accessed through self.*.
 var api = null;
 var handle = 0;
 var codecType = -1;
@@ -115,11 +115,11 @@ function ensureApi() {
     malloc: m._av_malloc,
     free: m._av_free,
   };
-  // 多线程内核导出的线程配置（ST 内核无此符号，不 cwrap）
+  // Thread configuration exported by multi-threaded kernel (ST kernel does not have this symbol and does not cwrap)
   if (typeof m._FFMpegSetThreads === 'function') {
     api.setThreads = m.cwrap('FFMpegSetThreads', 'number', ['number']);
   }
-  // 旧版胶水把 HEAPU8 挂在 Module 上；新版为全局 var（self.HEAPU8），此处同步兼容
+  // The old version of glue hangs HEAPU8 on Module; the new version is global var (self.HEAPU8), which is synchronized and compatible here
   if (m.HEAPU8 && !self.HEAPU8) self.HEAPU8 = m.HEAPU8;
 }
 
@@ -137,13 +137,13 @@ self.onmessage = function (e) {
       break;
     }
     case 'recycle': {
-      // 主线程画完帧寄回缓冲（transferable），入池复用；尺寸不符的由 takeBuffer 自然淘汰
+      // After the main thread finishes drawing the frame, it is sent back to the buffer (transferable) and put into the pool for reuse; those that do not match the size will be naturally eliminated by takeBuffer
       if (msg.yuv && yuvPool.length < YUV_POOL_MAX) yuvPool.push(msg.yuv);
       break;
     }
     case 'configure': {
-      // 首次 configure 决定内核形态：多线程内核（pthread + slice threading）仅在
-      // 页面跨域隔离（SharedArrayBuffer 可用）且请求线程数 >1 时加载，否则回退 ST。
+      // The first configure determines the kernel form: multi-threaded kernel (pthread + slice threading) only in
+      // The page is loaded when it is cross-domain isolated (SharedArrayBuffer is available) and the number of request threads is >1, otherwise it falls back to ST.
       threadsWanted = Math.max(0, Number(msg.threads) || 0);
       if (!kernelKind) loadKernel(threadsWanted > 1);
       if (!ready) {
@@ -156,7 +156,7 @@ self.onmessage = function (e) {
     case 'decode':
     case 'destroy': {
       if (!ready) {
-        // wasm 运行时未就绪：缓存（native 函数尚未导出可用）
+        // wasm runtime not ready: cache (native function has not been exported yet)
         pending.push(msg);
         return;
       }
@@ -168,14 +168,14 @@ self.onmessage = function (e) {
   }
 };
 
-/** 按需加载内核并启动就绪轮询；SAB 不可用时自动回退单线程内核。 */
+/** Loads the kernel on demand and starts readiness polling; automatically falls back to the single-threaded kernel when SAB is unavailable. */
 function loadKernel(wantsMt) {
   var useMt = wantsMt && typeof SharedArrayBuffer !== 'undefined';
   if (wantsMt && !useMt) {
     post({ ev: 'log', line: 'SharedArrayBuffer unavailable; falling back to the single-threaded kernel' });
   }
-  // 主导 wasm 定位：locateFile 指向内核目录绝对地址（胶水自行流式加载，
-  // 服务器需为 .wasm 提供 application/wasm 且 no-store）。
+  // Dominate wasm positioning: locateFile points to the absolute address of the kernel directory (glue loads by itself,
+  // The server needs to provide application/wasm and no-store for .wasm).
   try {
     self.Module = {
       locateFile: function (p) {
@@ -195,7 +195,7 @@ function loadKernel(wantsMt) {
   waitForRuntime();
 }
 
-/** 运行时就绪判定：导出函数可用（兼容同步/异步实例化）后冲刷 fetch 窗口期到达的全部命令。 */
+/** Runtime readiness determination: flush all commands that arrive during the fetch window after the exported function is available (compatible with synchronous/asynchronous instantiation). */
 function waitForRuntime() {
   var tries = 0;
   var timer = setInterval(function () {
@@ -210,7 +210,7 @@ function waitForRuntime() {
       pending = [];
       for (var i = 0; i < q.length; i++) self.onmessage({ data: q[i] });
     } else if (tries > 200) {
-      // 10s 仍未就绪
+      // Still not ready after 10s
       clearInterval(timer);
       post({ ev: 'load-error', message: 'runtime not ready after 10s' });
     }
@@ -221,15 +221,15 @@ function handleReady(msg) {
   switch (msg.cmd) {
     case 'configure': {
       ensureApi();
-      // 逆向结论（192.168.71.128 videoWorker.js）：Create(宽度, 高度, codetype)，
-      // 前两参为输出缓冲尺寸；Decode 以同一"宽度"值作为上下文键。
-      // codetype 语义：0=h264, 3=h265
+      // Reverse conclusion (192.168.71.128 videoWorker.js): Create(width, height, codetype),
+      // The first two parameters are the output buffer size; Decode uses the same "width" value as the context key.
+      // codetype semantics: 0=h264, 3=h265
       codecType = msg.codec === 'h265' ? 3 : 0;
       var w = msg.width || 1920;
       var h = msg.height || 1080;
       var threads = 0;
       if (kernelKind === 'mt' && threadsWanted > 1 && typeof self.Module._FFMpegSetThreads === 'function') {
-        // 池深（PTHREAD_POOL_SIZE）是硬上界，超出会死锁
+        //The pool depth (PTHREAD_POOL_SIZE) is a hard upper bound. If it exceeds the limit, it will cause a deadlock.
         threads = Math.min(threadsWanted, 6);
         api.setThreads(threads);
       }
@@ -250,24 +250,24 @@ function handleReady(msg) {
       var size = data.byteLength;
       if (size <= 0) return;
       pendingSeq = msg.seq;
-      // 帧头格式由 wasm 反汇编最终确认（Decode 在缓冲内扫描 magic 后按偏移取字段）：
-      //   @0 magic 33 22 11 xx（xx 非 0）| @4 strm_type(1=VIDEO)
-      //   @40 payload 大小 | @48 类型(1=video) | @52 payload 大小（C 取此字段 memcpy）
-      //   @56 codetype(0=h264,3=h265) | @60 pts ms | @80 usec(64 位) | @88 起 AnnexB 负载
+      // The frame header format is finally confirmed by wasm disassembly (Decode scans the magic in the buffer and takes the field according to the offset):
+      // @0 magic 33 22 11 xx (xx is not 0) | @4 strm_type(1=VIDEO)
+      // @40 payload size | @48 type (1=video) | @52 payload size (C takes this field memcpy)
+      // @56 codetype(0=h264,3=h265) | @60 pts ms | @80 usec(64 bit) | @88 onwards AnnexB load
       var framed = new Uint8Array(88 + size);
       var dv = new DataView(framed.buffer);
       framed[0] = 0x33;
       framed[1] = 0x22;
       framed[2] = 0x11;
-      framed[3] = 0x01; // magic（第 4 字节必须非零）
+      framed[3] = 0x01; // magic (4th byte must be non-zero)
       dv.setInt32(4, 1, true); // strm_type = VIDEO
-      dv.setInt32(40, size, true); // payload 长度（录制路径读取）
-      dv.setInt32(44, handle, true); // ch = 上下文键（宽度值，与 Create 一致）
+      dv.setInt32(40, size, true); // payload length (recording path reading)
+      dv.setInt32(44, handle, true); // ch = context key (width value, same as Create)
       dv.setInt32(48, 1, true); // type=video
-      dv.setInt32(52, size, true); // payload 长度（C 解析取此字段）
+      dv.setInt32(52, size, true); // payload length (C parses this field)
       dv.setInt32(56, codecType, true);
       dv.setInt32(60, pendingSeq * 40, true); // pts ms
-      dv.setUint32(80, pendingSeq * 40000, true); // usec 低位
+      dv.setUint32(80, pendingSeq * 40000, true); // usec low bit
       framed.set(data, 88);
       var ptr = api.malloc(framed.length);
       if (!ptr) {
@@ -284,7 +284,7 @@ function handleReady(msg) {
         try {
           ret = api.decodeTimed ? api.decodeTimed(handle, ptr, framed.length, typeof msg.pts90k === 'number' ? msg.pts90k : -1) : api.decode(handle, ptr, framed.length);
         } catch (ex) {
-          // 线程栈溢出等 wasm 异常在此捕获（worker 间 ErrorEvent 不携带堆栈）
+          // Wasm exceptions such as thread stack overflow are captured here (ErrorEvent between workers does not carry the stack)
           console.error('DECODE_THROW', String((ex && ex.stack) || ex).slice(0, 1800));
           post({ ev: 'decode-error', seq: msg.seq, ret: -999 });
           post({ ev: 'decode-done', seq: msg.seq });

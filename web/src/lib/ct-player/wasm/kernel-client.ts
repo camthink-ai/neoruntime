@@ -1,6 +1,6 @@
 // @ts-nocheck
 /**
- * WASM 内核客户端：经典 Worker 生命周期 + 消息协议 + 背压计数。
+ * WASM kernel client: classic Worker lifecycle + message protocol + backpressure count.
  */
 
 import type { VideoCodec } from '../shared/types';
@@ -8,7 +8,7 @@ import { createLogger } from '../shared/log';
 
 const log = createLogger('wasm');
 
-/** 资产版本（与 kernel-worker.js 的 ASSET_VER 同步；升级即破缓存） */
+/** Asset version (synchronized with ASSET_VER of kernel-worker.js; cache will be broken upon upgrade) */
 const KERNEL_VERSION = '1.3.0';
 
 export type KernelEvent =
@@ -32,7 +32,7 @@ export interface WasmKernelOptions {
   threads?: number;
 }
 
-/** 多线程内核线程数上限（worker 侧 PTHREAD_POOL_SIZE=6 的安全余量） */
+/** The upper limit of the number of multi-threaded kernel threads (safety margin of PTHREAD_POOL_SIZE=6 on the worker side) */
 const MAX_THREADS = 4;
 
 function autoThreads(): number {
@@ -48,7 +48,7 @@ function autoThreads(): number {
 
 export class WasmKernelClient {
   private worker: Worker | null = null;
-  /** 已下发未完成的解码请求数（背压丢弃依据） */
+  /** The number of outstanding decoding requests that have been issued (basis for backpressure discarding) */
   private outstanding = 0;
   private sentAt = new Map<number, number>();
   private completed = 0;
@@ -58,7 +58,7 @@ export class WasmKernelClient {
   private actualThreads: number | null = null;
   private peakOutstanding = 0;
   private loadFailed = false;
-  /** 最近一次 configure 请求的线程数（0=单线程） */
+  /** The number of threads requested by the most recent configure (0=single thread) */
   private threads = 0;
 
   constructor(
@@ -66,12 +66,12 @@ export class WasmKernelClient {
     private readonly onEvent: (e: KernelEvent) => void
   ) {}
 
-  /** 进行中的解码数。 */
+  /** Number of decodes in progress. */
   get inFlight(): number {
     return this.outstanding;
   }
 
-  /** 最近一次 configure 请求的线程数（0=单线程内核）。 */
+  /** The number of threads requested by the most recent configure (0=single-threaded kernel). */
   get configuredThreads(): number {
     return this.threads;
   }
@@ -88,8 +88,8 @@ export class WasmKernelClient {
   private ensureWorker(): Worker | null {
     if (this.worker || this.loadFailed) return this.worker;
     try {
-      // Vite/打包器静态分析要求 new URL 的 url 参数为字面量；
-      // 资产版本（缓存击穿）改为运行时附加查询参数。
+      // Vite/packager static analysis requires that the url parameter of new URL be a literal;
+      // Asset version (cache breakdown) changed to append query parameters at runtime.
       const base = this.opts.baseUrl ?? new URL('../wasm-kernel/', import.meta.url).href;
       const workerUrl = new URL('kernel-worker.js', base);
       workerUrl.searchParams.set('v', KERNEL_VERSION);
@@ -140,7 +140,7 @@ export class WasmKernelClient {
     return true;
   }
 
-  /** data 为规范 AnnexB 访问单元（会被 transfer，调用方不得复用）。 */
+  /** data is the standard AnnexB access unit (it will be transferred and the caller may not reuse it). */
   decode(data: Uint8Array, seq: number, pts90k?: number): void {
     const worker = this.worker;
     if (!worker) return;
@@ -151,9 +151,9 @@ export class WasmKernelClient {
   }
 
   /**
-   * 帧缓冲回收：渲染完成后把 frame 事件的 yuv 缓冲寄回 worker 复用，
-   * 消除每帧 ~1.4MB（720p）的分配 churn（GC 停顿会误触背压丢弃）。
-   * 回收的 buffer 归 worker 所有，调用方不得再引用。
+   * Frame buffer recycling: After rendering is completed, send the yuv buffer of the frame event back to the worker for reuse.
+   * Eliminate allocation churn of ~1.4MB per frame (720p) (GC pauses can falsely trigger backpressure drops).
+   * The recycled buffer is owned by the worker and cannot be referenced by the caller.
    */
   recycle(yuv: ArrayBuffer): void {
     this.worker?.postMessage({ cmd: 'recycle', yuv }, [yuv]);
@@ -162,7 +162,7 @@ export class WasmKernelClient {
   destroy(): void {
     if (!this.worker) return;
     this.worker.postMessage({ cmd: 'destroy' });
-    // 给内核一点时间释放上下文，再终止
+    // Give the kernel some time to release the context before terminating
     const worker = this.worker;
     this.worker = null;
     setTimeout(() => {

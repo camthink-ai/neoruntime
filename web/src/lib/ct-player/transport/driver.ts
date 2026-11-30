@@ -1,7 +1,7 @@
 // @ts-nocheck
 /**
- * WsDriver：WebSocket + 适配器 + 重连的驱动逻辑。
- * 同时运行于 Worker（ws-worker.ts）与主线程回退路径（ws.ts）。
+ * WsDriver: WebSocket + adapter + reconnection driver logic.
+ * Runs on Worker (ws-worker.ts) and main thread fallback path (ws.ts) at the same time.
  */
 
 import type { EncodedFrame, ReconnectPolicy, SourceAdapter, TransportStatus } from '../shared/types';
@@ -15,7 +15,7 @@ export interface DriverEvents {
   frame(f: EncodedFrame): void;
 }
 
-/** CONNECTING 卡死强关时限：握手不完成的 socket 会泄漏并占死后端连接。 */
+/** CONNECTING stuck time limit: sockets with incomplete handshake will leak and occupy the backend connection. */
 const CONNECT_FALLBACK_MS = 4000;
 
 export class WsDriver {
@@ -53,6 +53,15 @@ export class WsDriver {
     this.clearDetectionTimer();
     this.teardownSocket();
     this.adapter.reset();
+  }
+
+  reconnectAfterStall(): void {
+    if (this.stopped || !this.socket) return;
+    this.clearDetectionTimer();
+    this.teardownSocket();
+    this.adapter.reset();
+    // Treat a half-open socket as an abnormal close so the normal retry policy applies.
+    this.handleClose(1006, 'input stalled');
   }
 
   private clearTimer(): void {
@@ -144,7 +153,7 @@ export class WsDriver {
     };
 
     socket.onerror = () => {
-      // close 事件随后必发，重连决策只在 onClose 做，避免叠加重试循环
+      // The close event must be sent later, and the reconnection decision is only made in onClose to avoid superimposed retry loops.
     };
 
     socket.onmessage = (ev: MessageEvent) => {
@@ -191,7 +200,7 @@ export class WsDriver {
   }
 
   private scheduleReconnect(): void {
-    // 连接建立即抛异常（如 URL 非法）时走与关闭一致的重连路径
+    // When the connection is established and an exception is thrown (such as the URL is illegal), the reconnection path is consistent with the closure.
     this.handleClose(1006, 'connect-error');
   }
 }

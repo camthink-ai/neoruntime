@@ -1,8 +1,8 @@
 // @ts-nocheck
 /**
- * MSE 管道：EncodedFrame(AnnexB) → fMP4 remux → MediaSource → <video> 硬解。
- * H.264/H.265 双支持；SPS 变更整链路重建；H.265 MIME 探测失败 → CODEC_MISMATCH
- * （码流级降级信号，由 FallbackMachine 决策）。
+ * MSE pipeline: EncodedFrame(AnnexB) → fMP4 remux → MediaSource → <video> hard decoding.
+ * H.264/H.265 dual support; SPS change and full link reconstruction; H.265 MIME detection failure → CODEC_MISMATCH
+ * (Stream-level downgrade signal, determined by FallbackMachine).
  */
 
 import type { EncodedFrame } from '../shared/types';
@@ -58,9 +58,10 @@ export class MsePipeline implements Pipeline {
   private statsData: PipelineStats = { framesIn: 0, framesOut: 0, dropped: 0 };
   private recoveryTimer: ReturnType<typeof setTimeout> | null = null;
   private recoveryTimes: number[] = [];
-  /** 到达→真实时延采样：按 dts 记录每个访问单元进入管道的墙钟时间。 */
+  /** Track the time each access unit enters the pipeline. */
   private readonly latency = new LatencyTracker();
   private arrivals: { mediaMs: number; at: number }[] = [];
+  private lastSampledArrival: { mediaMs: number; at: number } | null = null;
 
   constructor(private readonly ctx: PipelineContext) {}
 
@@ -97,11 +98,11 @@ export class MsePipeline implements Pipeline {
       return;
     }
     if (this.codec === null) this.codec = frame.codec;
-    if (frame.codec !== this.codec) return; // 码流切换由 Player 层重建管道
+    if (frame.codec !== this.codec) return; // Code stream switching is performed by the Player layer to reconstruct the pipeline
 
-    // 参数集提取（基于索引，无重复扫描）。同时收齐本帧的候选参数集：
-    // SPS 变更触发重建时旧 PPS/VPS 已不匹配，必须整体换用同帧随行的
-    // 新参数集，否则会跳过携带变更的干净 IDR，冻结到参数集重发为止。
+    // Parameter set extraction (index-based, no repeated scanning). At the same time, collect the candidate parameter set of this frame:
+    // When the SPS change triggers reconstruction, the old PPS/VPS no longer matches, and the entire system must be replaced with the one accompanying the same frame.
+    // New parameter set, otherwise the clean IDR carrying changes will be skipped and frozen until the parameter set is resent.
     let newSps: Uint8Array | null = null;
     let newPps: Uint8Array | null = null;
     let newVps: Uint8Array | null = null;
@@ -119,7 +120,7 @@ export class MsePipeline implements Pipeline {
       }
     }
 
-    // SPS 内容变化（分辨率/编码参数变更）→ 整链路重建
+    // SPS content changes (resolution/encoding parameter changes) → entire link reconstruction
     if (newSps) {
       if (this.sps && !bytesEqual(this.sps, newSps)) {
         log.info('SPS changed, rebuilding MSE chain');
@@ -138,7 +139,7 @@ export class MsePipeline implements Pipeline {
     if (newPps) this.pps = newPps;
     if (newVps) this.vps = newVps;
 
-    // 参数集齐备 → 建 init segment
+    // Complete parameter set → Build init segment
     if (!this.initialized && this.sps && this.pps) {
       if (this.codec === 'h264') {
         const dims = parseH264SpsCodedSize(this.sps) ?? { width: 1920, height: 1080 };
@@ -154,7 +155,7 @@ export class MsePipeline implements Pipeline {
       } else if (this.vps && this.sps && this.pps) {
         const built = createHevcInitSegment(this.vps, this.sps, this.pps);
         if (!built) {
-          // 真实 SPS PTL 探测失败：本机 MSE 解不了这条流 → 码流级降级
+          // Real SPS PTL detection failed: The local MSE cannot decode this stream → stream level downgrade
           log.warn('HEVC init failed (PTL probe or MIME unsupported)');
           this.ctx.onFatal('CODEC_MISMATCH', { codec: 'h265' });
           return;
@@ -170,7 +171,7 @@ export class MsePipeline implements Pipeline {
       }
     }
 
-    // 媒体片段
+    // media fragment
     if (this.recoveryTimer !== null) return;
     const hasVcl = frame.nalus.some((n) =>
       this.codec === 'h264' ? isH264Vcl(n.type) : isHevcVcl(n.type)
@@ -179,7 +180,7 @@ export class MsePipeline implements Pipeline {
 
     if (!this.gotKeyframe) {
       if (!frame.keyframe) {
-        this.statsData.dropped += 1; // 首个 IDR 前丢弃（MSE 要求随机访问点起步）
+        this.statsData.dropped += 1; // Discard before the first IDR (MSE requires random access point to start)
         return;
       }
       this.gotKeyframe = true;
@@ -190,7 +191,7 @@ export class MsePipeline implements Pipeline {
       this.muxer.setFrameRate(timing.fps);
       this.lastFps = timing.fps;
     }
-    // 样本过滤：h264 去 SPS/PPS/SEI/AUD；h265 仅 VCL
+    //Sample filtering: h264 goes to SPS/PPS/SEI/AUD; h265 only VCL
     const filter =
       this.codec === 'h264'
         ? (t: number) => t !== 7 && t !== 8 && t !== 6 && t !== 9
@@ -203,7 +204,7 @@ export class MsePipeline implements Pipeline {
     this.statsData.framesOut += 1;
   }
 
-  /** 记录访问单元到达时刻（媒体毫秒 = dts/90，与 video.currentTime 同轨）。 */
+  /** Record the decode timestamp and arrival time of an access unit. */
   private rememberArrival(mediaMs: number): void {
     const at = performance.now();
     this.arrivals.push({ mediaMs, at });
@@ -213,6 +214,7 @@ export class MsePipeline implements Pipeline {
 
   private clearArrivals(): void {
     this.arrivals = [];
+    this.lastSampledArrival = null;
     this.latency.reset();
   }
 
@@ -229,8 +231,8 @@ export class MsePipeline implements Pipeline {
   }
 
   latencyInfo(): { latencyMs: number | null; bufferedMs: number | null; liveLagMs: number | null } {
-    // source.latencyMs 是"落后 live edge 的缓冲距离"（被低时延追赶压到 ~0），
-    // 仅供 A/V 同步消费；展示用 latencyMs 换成到达→显示的真实时延。
+    // The source reports distance from the live edge for A/V synchronization.
+    // The displayed value instead estimates time spent in the player pipeline.
     const info = this.source?.latencyInfo() ?? { latencyMs: null, bufferedMs: null };
     if (this.ctx.mode === 'playback') {
       return { latencyMs: null, bufferedMs: info.bufferedMs, liveLagMs: info.latencyMs };
@@ -241,7 +243,7 @@ export class MsePipeline implements Pipeline {
     }
     const now = performance.now();
     const mediaMs = video.currentTime * 1000;
-    // 到达日志按媒体时间升序：取播放头之前最近一条 = 当前正在显示的帧的到达时刻。
+    // Find the latest recorded decode timestamp at or before the playhead.
     let lo = 0;
     let hi = this.arrivals.length - 1;
     let idx = -1;
@@ -250,12 +252,15 @@ export class MsePipeline implements Pipeline {
       if (this.arrivals[mid].mediaMs <= mediaMs) { idx = mid; lo = mid + 1; }
       else hi = mid - 1;
     }
-    if (idx >= 0) this.latency.record(this.arrivals[idx].at, now);
+    if (idx >= 0 && this.arrivals[idx] !== this.lastSampledArrival) {
+      this.lastSampledArrival = this.arrivals[idx];
+      this.latency.record(this.arrivals[idx].at, now);
+    }
     return { latencyMs: this.latency.snapshot(now), bufferedMs: info.bufferedMs, liveLagMs: info.latencyMs };
   }
 
   seek(sec: number): void {
-    // NaN = 跳 live edge（A/V 同步与直播恢复共用语义）
+    // NaN = jump live edge (A/V synchronization and live broadcast recovery share the same semantics)
     if (!Number.isFinite(sec)) {
       this.source?.seekToLiveEdge();
       return;

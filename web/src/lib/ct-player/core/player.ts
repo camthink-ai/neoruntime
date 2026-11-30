@@ -127,7 +127,7 @@ export class CTPlayer {
     this.lastFramesOut = 0;
 
     this.health = new HealthMonitor({
-      onStall: () => this.dispatchMachine({ type: 'stall' }),
+      onStall: () => this.transport?.reconnectAfterStall(),
       onErrorBurst: () => this.dispatchMachine({ type: 'fatal', code: 'DECODE_ERROR' }),
     });
     this.health.start();

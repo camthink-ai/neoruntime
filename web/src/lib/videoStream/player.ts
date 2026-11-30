@@ -73,7 +73,7 @@ export class VideoStreamPlayer {
 
   resetStartState(): this { this.started = false; return this; }
 
-  /** 运行时更新渲染填充模式（adaptive 由宿主解析后传入，引擎下一帧生效）。 */
+  /** Update the rendering fill mode at runtime (adaptive is parsed by the host and passed in, and the engine will take effect in the next frame). */
   setObjectFit(fit: 'contain' | 'cover'): void {
     this.objectFit = fit;
     this.player?.setObjectFit(fit);

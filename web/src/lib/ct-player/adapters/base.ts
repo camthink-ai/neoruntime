@@ -145,8 +145,8 @@ export class NaluFramer {
     for (const n of scanned) {
       if (n.partial) continue;
       this.feedNalu(n, frames, ts);
-      // 关闭的 AU 记录持有旧缓冲的视图（旧缓冲仍被引用，GC 安全），
-      // 无需回退 keepFrom——回退会让 endMessage 重复喂数据
+      // Closed AU record holds view of old buffer (old buffer is still referenced, GC safe),
+      // No need to roll back keepFrom - rolling back will make endMessage repeatedly feed data
     }
     this.buf = keepFrom < this.buf.length ? this.buf.slice(keepFrom) : new Uint8Array(0);
     return frames;
@@ -186,10 +186,10 @@ export class NaluFramer {
     const vcl = codec === 'h264' ? isH264Vcl(type) : isHevcVcl(type);
 
     let closedAu = false;
-    // "新 VCL 到来即关闭上一个 AU"的启发式仅适用于无边界字节流（stream
-    // framing）。message framing 每条消息即一个完整 AU（relay 整帧打包），
-    // 多 slice 图像的各 slice 会连续出现——此时必须保持累积等到 endMessage
-    // 一起发出，否则同一 PTS 的半截图像会被当作独立帧提交给解码器。
+    // The heuristic "Close the previous AU when a new VCL arrives" only applies to unbounded byte streams (stream
+    //framing). message framing Each message is a complete AU (relay whole frame packaging),
+    // Each slice of a multi-slice image will appear continuously - at this time, accumulation must be maintained until endMessage
+    //Emitted together, otherwise half-images of the same PTS will be submitted to the decoder as independent frames.
     if (this.framing === 'stream' && vcl && this.pendingAu.some((r) => r.vcl)) {
       const frame = this.emitPending(ts);
       if (frame) frames.push(frame);
