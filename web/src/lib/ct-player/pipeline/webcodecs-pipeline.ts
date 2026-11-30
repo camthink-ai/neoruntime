@@ -15,6 +15,7 @@ import { hevcCodecString, parseHevcSpsPtl } from '../media/fmp4/hevc-muxer';
 import { concatBytes } from '../adapters/base';
 import { createLogger } from '../shared/log';
 import { DrawTiming } from './draw-timing';
+import { LatencyTracker } from './latency-tracker';
 
 const log = createLogger('webcodecs-pipeline');
 
@@ -83,6 +84,9 @@ export class WebCodecsPipeline implements Pipeline {
   private renderBaseUs: number | null = null;
   private lastChunkTsUs: number | null = null;
   private presentTimer: number | null = null;
+  /** 到达→真实时延采样：chunk 时间戳(µs) → submit 墙钟时刻。 */
+  private readonly latency = new LatencyTracker();
+  private arrivalByTs = new Map<number, number>();
 
   constructor(private readonly ctx: PipelineContext) {}
 
@@ -187,6 +191,7 @@ export class WebCodecsPipeline implements Pipeline {
     if (data.length === 0) return;
 
     try {
+      this.rememberArrival(timestampUs);
       this.decoder.decode(
         new EncodedVideoChunk({
           type: keyframe ? 'key' : 'delta',
@@ -200,6 +205,24 @@ export class WebCodecsPipeline implements Pipeline {
       this.ctx.onDecodeError?.();
       this.ctx.onFatal('DECODE_ERROR', err);
     }
+  }
+
+  /** 记录 chunk 提交时刻；上限淘汰防止丢帧场景下的无限增长。 */
+  private rememberArrival(tsUs: number): void {
+    this.arrivalByTs.set(tsUs, performance.now());
+    if (this.arrivalByTs.size > 512) {
+      const it = this.arrivalByTs.keys();
+      for (let i = 0; i < 128; i++) {
+        const k = it.next();
+        if (k.done) break;
+        this.arrivalByTs.delete(k.value);
+      }
+    }
+  }
+
+  private clearArrivals(): void {
+    this.arrivalByTs.clear();
+    this.latency.reset();
   }
 
   private collectHevc(frame: EncodedFrame): void {
@@ -442,6 +465,11 @@ export class WebCodecsPipeline implements Pipeline {
     c.drawImage(frame, drawX, drawY, drawW, drawH);
     // 供快照裁剪：记录画面在 backing store 中的精确矩形（设备像素）。
     this.ctx.render.setContentRect({ x: drawX * dpr, y: drawY * dpr, w: drawW * dpr, h: drawH * dpr });
+    const arrival = this.arrivalByTs.get(frame.timestamp);
+    if (arrival !== undefined) {
+      this.arrivalByTs.delete(frame.timestamp);
+      this.latency.record(arrival, performance.now());
+    }
     this.statsData.videoSize = { width: frame.displayWidth, height: frame.displayHeight };
     this.drawTiming.record(performance.now());
     frame.close();
@@ -476,7 +504,7 @@ export class WebCodecsPipeline implements Pipeline {
   }
 
   latencyInfo(): { latencyMs: number | null; bufferedMs: number | null } {
-    return { latencyMs: null, bufferedMs: null };
+    return { latencyMs: this.latency.snapshot(performance.now()), bufferedMs: null };
   }
 
   destroy(): void {
@@ -503,5 +531,6 @@ export class WebCodecsPipeline implements Pipeline {
     this.vps = null;
     this.hevcCodec = null;
     this.hasKey = false;
+    this.clearArrivals();
   }
 }

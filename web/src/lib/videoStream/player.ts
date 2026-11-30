@@ -231,7 +231,7 @@ export class VideoStreamPlayer {
     return {
       bandwidth: stats.bitrateKBps,
       // stats.latencyMs is milliseconds; the consumer renders seconds.
-      latency: (stats.latencyMs ?? 0) / 1000,
+      latency: stats.latencyMs === null ? null : stats.latencyMs / 1000,
       bufferTime: (stats.bufferedMs ?? 0) / 1000,
       playbackRate: this.video?.playbackRate ?? 1,
       packetsPerSecond: stats.pps,

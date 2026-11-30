@@ -597,8 +597,10 @@ export class CTPlayer {
         this.lastTransportStats = { bytes: t.bytes, messages: t.messages };
       }
       // A/V sync uses audio as the master clock and seeks to the live edge when video falls too far behind.
+      // It needs the buffer-distance semantics (MSE only); latencyMs is now the
+      // arrival→display metric and is not comparable against audio.bufferedMs.
       if (this.audio?.active && !this.sourceRef?.audio?.parsePacket && this.audioSyncMaxDriftMs !== null && this.pipeline) {
-        const v = this.pipeline.latencyInfo().latencyMs;
+        const v = this.pipeline.latencyInfo().liveLagMs ?? null;
         const a = this.audio.bufferedMs;
         if (v !== null && v - a > this.audioSyncMaxDriftMs + 200) {
           this.pipeline.seek?.(Number.NaN); // In live mode, seek(NaN) jumps to the live edge.

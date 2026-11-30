@@ -49,8 +49,12 @@ export interface Pipeline {
   suspend(): void;
   resume(): void;
   stats(): PipelineStats;
-  /** 实时延迟信息（MSE 可得，Canvas 路径为 null） */
-  latencyInfo(): { latencyMs: number | null; bufferedMs: number | null };
+  /** 实时延迟信息：latencyMs 为到达→显示的真实时延（三条管道均提供）；liveLagMs 保留 MSE 落后 live edge 的缓冲距离供 A/V 同步使用 */
+  latencyInfo(): {
+    latencyMs: number | null;
+    bufferedMs: number | null;
+    liveLagMs?: number | null;
+  };
   /** 回放控制（仅 playback 模式的管道实现） */
   seek?(sec: number): void;
   setSpeed?(rate: number): void;

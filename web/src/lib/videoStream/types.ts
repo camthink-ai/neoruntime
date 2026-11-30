@@ -2,7 +2,7 @@ export type StreamProtocol = 'mse-h264' | 'webrtc' | 'hls';
 
 export interface StreamPlayerStats {
   bandwidth: number;
-  latency: number;
+  latency: number | null;
   bufferTime: number;
   playbackRate: number;
   packetsPerSecond: number;

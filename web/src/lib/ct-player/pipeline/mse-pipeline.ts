@@ -8,6 +8,7 @@
 import type { EncodedFrame } from '../shared/types';
 import type { Pipeline, PipelineContext, PipelineStats } from './types';
 import { MseSource } from './mse-source';
+import { LatencyTracker } from './latency-tracker';
 import { H264Muxer } from '../media/fmp4/h264-muxer';
 import { HevcMuxer, createHevcInitSegment } from '../media/fmp4/hevc-muxer';
 import { MediaClock } from '../media/clock';
@@ -57,6 +58,9 @@ export class MsePipeline implements Pipeline {
   private statsData: PipelineStats = { framesIn: 0, framesOut: 0, dropped: 0 };
   private recoveryTimer: ReturnType<typeof setTimeout> | null = null;
   private recoveryTimes: number[] = [];
+  /** 到达→真实时延采样：按 dts 记录每个访问单元进入管道的墙钟时间。 */
+  private readonly latency = new LatencyTracker();
+  private arrivals: { mediaMs: number; at: number }[] = [];
 
   constructor(private readonly ctx: PipelineContext) {}
 
@@ -125,6 +129,7 @@ export class MsePipeline implements Pipeline {
         this.pps = null;
         this.vps = null;
         this.clock.reset();
+        this.clearArrivals();
         this.lastFps = 30;
         source.reset();
       }
@@ -192,9 +197,23 @@ export class MsePipeline implements Pipeline {
         : (t: number) => isHevcVcl(t);
     const sample = frameToAvcc(frame, filter);
     if (sample.length === 0) return;
+    this.rememberArrival(timing.dts / 90);
     const segment = this.muxer.createMediaSegment(sample, frame.keyframe, timing.dts, timing.cto);
     source.append(segment);
     this.statsData.framesOut += 1;
+  }
+
+  /** 记录访问单元到达时刻（媒体毫秒 = dts/90，与 video.currentTime 同轨）。 */
+  private rememberArrival(mediaMs: number): void {
+    const at = performance.now();
+    this.arrivals.push({ mediaMs, at });
+    while (this.arrivals.length > 900) this.arrivals.shift();
+    while (this.arrivals.length > 0 && at - this.arrivals[0].at > 20_000) this.arrivals.shift();
+  }
+
+  private clearArrivals(): void {
+    this.arrivals = [];
+    this.latency.reset();
   }
 
   suspend(): void {
@@ -209,8 +228,30 @@ export class MsePipeline implements Pipeline {
     return { ...this.statsData };
   }
 
-  latencyInfo(): { latencyMs: number | null; bufferedMs: number | null } {
-    return this.source?.latencyInfo() ?? { latencyMs: null, bufferedMs: null };
+  latencyInfo(): { latencyMs: number | null; bufferedMs: number | null; liveLagMs: number | null } {
+    // source.latencyMs 是"落后 live edge 的缓冲距离"（被低时延追赶压到 ~0），
+    // 仅供 A/V 同步消费；展示用 latencyMs 换成到达→显示的真实时延。
+    const info = this.source?.latencyInfo() ?? { latencyMs: null, bufferedMs: null };
+    if (this.ctx.mode === 'playback') {
+      return { latencyMs: null, bufferedMs: info.bufferedMs, liveLagMs: info.latencyMs };
+    }
+    const video = this.ctx.render.getVideo();
+    if (!video || video.paused || this.arrivals.length === 0) {
+      return { latencyMs: this.latency.snapshot(performance.now()), bufferedMs: info.bufferedMs, liveLagMs: info.latencyMs };
+    }
+    const now = performance.now();
+    const mediaMs = video.currentTime * 1000;
+    // 到达日志按媒体时间升序：取播放头之前最近一条 = 当前正在显示的帧的到达时刻。
+    let lo = 0;
+    let hi = this.arrivals.length - 1;
+    let idx = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (this.arrivals[mid].mediaMs <= mediaMs) { idx = mid; lo = mid + 1; }
+      else hi = mid - 1;
+    }
+    if (idx >= 0) this.latency.record(this.arrivals[idx].at, now);
+    return { latencyMs: this.latency.snapshot(now), bufferedMs: info.bufferedMs, liveLagMs: info.latencyMs };
   }
 
   seek(sec: number): void {
@@ -244,6 +285,7 @@ export class MsePipeline implements Pipeline {
       this.initialized = false;
       this.muxer = null;
       this.clock.reset();
+      this.clearArrivals();
       this.lastFps = 30;
     }, RECOVERY_DELAY_MS);
   }
@@ -263,5 +305,6 @@ export class MsePipeline implements Pipeline {
     this.vps = null;
     this.initialized = false;
     this.gotKeyframe = false;
+    this.clearArrivals();
   }
 }

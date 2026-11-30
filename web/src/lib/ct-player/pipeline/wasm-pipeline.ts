@@ -18,6 +18,7 @@ import { parseH264SpsCodedSize } from '../media/sps-h264';
 import { parseHevcSpsResolution } from '../media/fmp4/hevc-muxer';
 import { createLogger } from '../shared/log';
 import { DrawTiming } from './draw-timing';
+import { LatencyTracker } from './latency-tracker';
 import { AudioPresenter } from '../media/audio-presenter';
 import { PacedPresenter } from '../media/paced-presenter';
 import { MediaClock } from '../media/clock';
@@ -58,6 +59,9 @@ export class WasmPipeline implements Pipeline {
   private readonly drawTiming = new DrawTiming();
   /** 粗粒度 PTS 归一化（与硬件路径同款裁决：不可信 PTS → 到达节奏合成轨）。 */
   private readonly clock = new MediaClock();
+  /** 到达→真实时延采样：帧序号 → submit 墙钟时刻（贯穿 worker 解码与展示调度）。 */
+  private readonly latency = new LatencyTracker();
+  private seqArrival = new Map<number, number>();
   private statsData: PipelineStats = { framesIn: 0, framesOut: 0, dropped: 0 };
   private dropReasons = { beforeConfiguration: 0, waitingForKeyframe: 0, queueOverflow: 0, suspended: 0, presentation: 0 };
   /** 等待下发 worker 的帧（信用制：仅在途 < MAX_INFLIGHT_DECODES 时发送） */
@@ -85,7 +89,7 @@ export class WasmPipeline implements Pipeline {
       this.presenter = new AudioPresenter({
         clock: this.ctx.audioClock.getPts90k,
         maxDriftMs: this.ctx.audioClock.maxDriftMs,
-        present: frame => this.drawFrame(frame.yuv, frame.width, frame.height),
+        present: frame => this.drawFrame(frame.yuv, frame.width, frame.height, frame.arrival),
         discard: frame => { this.statsData.dropped++; this.dropReasons.presentation++; this.kernel?.recycle(frame.yuv); },
       });
     } else if (this.renderer && this.ctx.latency.jitterBufferMs > 0) {
@@ -94,7 +98,7 @@ export class WasmPipeline implements Pipeline {
         maxPending: this.ctx.latency.maxPendingFrames,
         maxLeadMs: 1500,
         resyncOnOverflow: true,
-        present: frame => this.drawFrame(frame.yuv, frame.width, frame.height),
+        present: frame => this.drawFrame(frame.yuv, frame.width, frame.height, frame.arrival),
         discard: frame => { this.statsData.dropped++; this.dropReasons.presentation++; this.kernel?.recycle(frame.yuv); },
       });
     }
@@ -191,6 +195,15 @@ export class WasmPipeline implements Pipeline {
     }
     while (this.waiting.length > 0 && kernel.inFlight < MAX_INFLIGHT_DECODES) {
       const next = this.waiting.shift()!;
+      this.seqArrival.set(next.frame.seq, next.at);
+      if (this.seqArrival.size > 512) {
+        const it = this.seqArrival.keys();
+        for (let i = 0; i < 128; i++) {
+          const k = it.next();
+          if (k.done) break;
+          this.seqArrival.delete(k.value);
+        }
+      }
       kernel.decode(next.frame.data, next.frame.seq, next.frame.pts90k);
     }
     this.peakQueueLen = Math.max(this.peakQueueLen, kernel.inFlight + this.waiting.length);
@@ -208,17 +221,19 @@ export class WasmPipeline implements Pipeline {
         return;
       case 'frame': {
         // The kernel returns display-order pictures with their own PTS when available.
+        const arrival = this.seqArrival.get(ev.seq);
+        this.seqArrival.delete(ev.seq);
         if (!this.suspended && this.renderer) {
-          if (this.presenter && ev.pts90k !== undefined) this.presenter.push({ yuv: ev.yuv, width: ev.width, height: ev.height }, ev.pts90k);
+          if (this.presenter && ev.pts90k !== undefined) this.presenter.push({ yuv: ev.yuv, width: ev.width, height: ev.height, arrival }, ev.pts90k);
           else if (this.pacedPresenter && ev.pts90k !== undefined) {
             // Coarse device PTS (one value shared by a second of frames) would
             // give every picture the same due time and collapse them as overdue
             // duplicates. Route through MediaClock like the hardware paths so
             // untrusted PTS falls back to the arrival-based track.
             const timing = this.clock.next(ev.pts90k);
-            this.pacedPresenter.push([{ pts: timing.ptsRelative, item: { yuv: ev.yuv, width: ev.width, height: ev.height } }]);
+            this.pacedPresenter.push([{ pts: timing.ptsRelative, item: { yuv: ev.yuv, width: ev.width, height: ev.height, arrival } }]);
           }
-          else { this.presenter?.untimed(); this.pacedPresenter?.clear(); this.drawFrame(ev.yuv, ev.width, ev.height); }
+          else { this.presenter?.untimed(); this.pacedPresenter?.clear(); this.drawFrame(ev.yuv, ev.width, ev.height, arrival); }
         } else {
           // 缓冲寄回 worker 复用（挂起未渲染的帧也回收），消除逐帧大分配的 GC 停顿
           this.kernel?.recycle(ev.yuv);
@@ -226,6 +241,7 @@ export class WasmPipeline implements Pipeline {
         return;
       }
       case 'decode-error':
+        this.seqArrival.delete(ev.seq);
         // ffmpeg 对个别坏包返回错误是正常容忍（跳帧继续）：
         // 只有持续报错且始终无输出才判定致命，不参与全局风暴计数
         this.decodeErrors += 1;
@@ -246,11 +262,12 @@ export class WasmPipeline implements Pipeline {
     }
   }
 
-  /** 渲染一帧并回收缓冲。 */
-  private drawFrame(yuv: ArrayBuffer, width: number, height: number): void {
+  /** 渲染一帧并回收缓冲。arrival 为该帧进入管道的墙钟时刻，用于时延采样。 */
+  private drawFrame(yuv: ArrayBuffer, width: number, height: number, arrival?: number): void {
     if (this.renderer) {
       const started = performance.now();
       this.renderer.draw(new Uint8Array(yuv), width, height);
+      if (arrival !== undefined) this.latency.record(arrival, performance.now());
       this.drawTiming.record(performance.now());
       this.renderTotalMs += performance.now() - started;
       this.renderSamples++;
@@ -293,7 +310,7 @@ export class WasmPipeline implements Pipeline {
   }
 
   latencyInfo(): { latencyMs: number | null; bufferedMs: number | null } {
-    return { latencyMs: null, bufferedMs: null };
+    return { latencyMs: this.latency.snapshot(performance.now()), bufferedMs: null };
   }
 
   destroy(): void {
@@ -308,5 +325,7 @@ export class WasmPipeline implements Pipeline {
     this.configured = false;
     this.hasKey = false;
     this.waiting = [];
+    this.seqArrival.clear();
+    this.latency.reset();
   }
 }
