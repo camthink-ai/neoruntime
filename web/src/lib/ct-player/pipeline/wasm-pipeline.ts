@@ -19,6 +19,7 @@ import { parseHevcSpsResolution } from '../media/fmp4/hevc-muxer';
 import { createLogger } from '../shared/log';
 import { DrawTiming } from './draw-timing';
 import { LatencyTracker } from './latency-tracker';
+import { WasmArrivals } from './wasm-arrivals';
 import { AudioPresenter } from '../media/audio-presenter';
 import { PacedPresenter } from '../media/paced-presenter';
 import { MediaClock } from '../media/clock';
@@ -37,6 +38,7 @@ const QUEUE_HARD_LIMIT = 64;
 const QUEUE_SOFT_DEPTH = 8;
 const QUEUE_HEAD_MAX_AGE_MS = 1500;
 const RECOVERY_KEYFRAME_MAX_AGE_MS = 1000;
+const MAX_CONSECUTIVE_DECODE_ERRORS = 60;
 
 export class WasmPipeline implements Pipeline {
   readonly tech = 'wasm';
@@ -50,6 +52,8 @@ export class WasmPipeline implements Pipeline {
   private suspended = false;
   private readyReported = false;
   private decodeErrors = 0;
+  private consecutiveDecodeErrors = 0;
+  private decodeFatalReported = false;
   private configureStarted = 0;
   private initMs: number | null = null;
   private renderTotalMs = 0;
@@ -57,9 +61,9 @@ export class WasmPipeline implements Pipeline {
   private readonly drawTiming = new DrawTiming();
   /** Normalize coarse PTS using the same arrival-based timeline as the hardware paths. */
   private readonly clock = new MediaClock();
-  /** Track submission time by sequence number across decode and presentation. */
+  /** Track arrival times by output-picture PTS across decode and presentation. */
   private readonly latency = new LatencyTracker();
-  private seqArrival = new Map<number, number>();
+  private readonly arrivals = new WasmArrivals();
   private statsData: PipelineStats = { framesIn: 0, framesOut: 0, dropped: 0 };
   private dropReasons = { beforeConfiguration: 0, waitingForKeyframe: 0, queueOverflow: 0, suspended: 0, presentation: 0 };
   /** Waiting for the frame to be sent to the worker (credit system: only sent when in transit < MAX_INFLIGHT_DECODES) */
@@ -194,15 +198,7 @@ export class WasmPipeline implements Pipeline {
     }
     while (this.waiting.length > 0 && kernel.inFlight < MAX_INFLIGHT_DECODES) {
       const next = this.waiting.shift()!;
-      this.seqArrival.set(next.frame.seq, next.at);
-      if (this.seqArrival.size > 512) {
-        const it = this.seqArrival.keys();
-        for (let i = 0; i < 128; i++) {
-          const k = it.next();
-          if (k.done) break;
-          this.seqArrival.delete(k.value);
-        }
-      }
+      this.arrivals.remember(next.frame.seq, next.frame.pts90k, next.at);
       kernel.decode(next.frame.data, next.frame.seq, next.frame.pts90k);
     }
     this.peakQueueLen = Math.max(this.peakQueueLen, kernel.inFlight + this.waiting.length);
@@ -220,8 +216,8 @@ export class WasmPipeline implements Pipeline {
         return;
       case 'frame': {
         // The kernel returns display-order pictures with their own PTS when available.
-        const arrival = this.seqArrival.get(ev.seq);
-        this.seqArrival.delete(ev.seq);
+        this.consecutiveDecodeErrors = 0;
+        const arrival = this.arrivals.take(ev.pts90k);
         if (!this.suspended && this.renderer) {
           if (this.presenter && ev.pts90k !== undefined) this.presenter.push({ yuv: ev.yuv, width: ev.width, height: ev.height, arrival }, ev.pts90k);
           else if (this.pacedPresenter && ev.pts90k !== undefined) {
@@ -240,12 +236,14 @@ export class WasmPipeline implements Pipeline {
         return;
       }
       case 'decode-error':
-        this.seqArrival.delete(ev.seq);
-        // ffmpeg normally tolerates errors returned by individual bad packets (continues by skipping frames):
-        // Only if errors are reported continuously and there is no output, it will be considered fatal and will not participate in the global storm count.
+        this.arrivals.discard(ev.seq);
+        // Isolated bad packets are tolerated, but sustained errors without
+        // decoded pictures must enter the normal fallback path.
         this.decodeErrors += 1;
-        if (this.decodeErrors > 60 && this.statsData.framesOut === 0) {
-          this.ctx.onFatal('DECODE_ERROR', { decodeErrors: this.decodeErrors, framesOut: 0 });
+        this.consecutiveDecodeErrors += 1;
+        if (!this.decodeFatalReported && this.consecutiveDecodeErrors > MAX_CONSECUTIVE_DECODE_ERRORS) {
+          this.decodeFatalReported = true;
+          this.ctx.onFatal('DECODE_ERROR', { decodeErrors: this.decodeErrors, consecutiveDecodeErrors: this.consecutiveDecodeErrors });
         }
         return;
       case 'log':
@@ -324,7 +322,7 @@ export class WasmPipeline implements Pipeline {
     this.configured = false;
     this.hasKey = false;
     this.waiting = [];
-    this.seqArrival.clear();
+    this.arrivals.clear();
     this.latency.reset();
   }
 }
