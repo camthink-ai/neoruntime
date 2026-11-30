@@ -1,6 +1,6 @@
 /**
- * WebGL YUV420P 渲染器（WASM 管道用；禁止 Canvas2D 逐像素转换）。
- * 输入：连续内存的 Y/U/V 平面（stride = width），BT.601 limited range。
+ * WebGL YUV420P renderer (for WASM pipeline; disables Canvas2D per-pixel conversion).
+ * Input: Y/U/V plane of continuous memory (stride = width), BT.601 limited range.
  */
 
 const VERTEX_SRC = `
@@ -46,7 +46,7 @@ export class WebGLYuvRenderer {
   ) {
     this.objectFit = objectFit;
     this.onContentRect = onContentRect;
-    // preserveDrawingBuffer：供截图/像素校验外部读取（性能代价可忽略）
+    // preserveDrawingBuffer: for external reading of screenshots/pixel verification (the performance cost is negligible)
     const gl = canvas.getContext('webgl', {
       alpha: false,
       antialias: false,
@@ -54,8 +54,8 @@ export class WebGLYuvRenderer {
     }) as WebGLRenderingContext | null;
     if (!gl) return;
     this.gl = gl;
-    // 紧凑 Y/U/V 平面按行上传：宽度非 4 字节对齐（如 540 宽的 chroma 270）
-    // 时默认 UNPACK_ALIGNMENT=4 会按 4 字节行距读取，越界取到下一行数据。
+    // Compact Y/U/V planes are uploaded row by row: width is not 4-byte aligned (like 540 wide chroma 270)
+    // The default UNPACK_ALIGNMENT=4 will read according to 4-byte line spacing, and the next line of data will be fetched when crossing the boundary.
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
 
     const compile = (type: number, src: string): WebGLShader | null => {
@@ -119,12 +119,12 @@ export class WebGLYuvRenderer {
     return this.gl !== null;
   }
 
-  /** 运行时切换填充模式（下一帧生效）。 */
+  /** Switch fill mode during runtime (takes effect on next frame). */
   setObjectFit(fit: 'contain' | 'cover'): void {
     this.objectFit = fit;
   }
 
-  /** yuv 为连续 [Y | U | V] 缓冲（stride = width）。 */
+  /** yuv is a continuous [Y | U | V] buffer (stride = width). */
   draw(yuv: Uint8Array, width: number, height: number): void {
     const gl = this.gl;
     if (!gl) return;
@@ -154,7 +154,7 @@ export class WebGLYuvRenderer {
     upload(1, yLen, width >> 1, height >> 1);
     upload(2, yLen + uvLen, width >> 1, height >> 1);
 
-    // objectFit：cover 铺满裁切 / contain 完整显示
+    // objectFit: cover full cropping / contain full display
     const canvas = gl.canvas as HTMLCanvasElement;
     const cssW = canvas.clientWidth || width;
     const cssH = canvas.clientHeight || height;
@@ -176,7 +176,7 @@ export class WebGLYuvRenderer {
     const vw = Math.round(drawW);
     const vh = Math.round(drawH);
     gl.viewport(vx, vy, vw, vh);
-    // 供快照裁剪：画面在 backing store 中的精确矩形（设备像素）。
+    // For snapshot cropping: the exact rectangle (device pixels) of the image in the backing store.
     this.onContentRect?.({ x: vx, y: vy, w: vw, h: vh });
     gl.clearColor(0, 0, 0, 1);
     gl.clear(gl.COLOR_BUFFER_BIT);

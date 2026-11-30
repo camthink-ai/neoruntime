@@ -127,36 +127,40 @@ export class CTPlayer {
     this.lastFramesOut = 0;
 
     this.health = new HealthMonitor({
-      onStall: () => this.dispatchMachine({ type: 'stall' }),
+      onStall: this.mode === 'live' ? () => this.transport?.reconnectAfterStall() : undefined,
       onErrorBurst: () => this.dispatchMachine({ type: 'fatal', code: 'DECODE_ERROR' }),
     });
     this.health.start();
 
     this.setState('connecting');
+    if (this.destroyed || generation !== this.sessionGeneration) return;
     this.transport = new WsTransport();
     this.transport.onStatus((s) => this.onTransportStatus(s));
     this.transport.onFrame((f) => this.onFrame(f));
     this.transport.open(source.transport.url, source.adapter, {
       reconnect: source.transport.reconnect,
     });
+    if (this.destroyed || generation !== this.sessionGeneration) return;
     this.startStatsTimer();
 
     // Audio is enabled by configuration and can be temporarily disabled with enabled: false.
     if (source.audio && source.audio.enabled !== false) {
-      this.audio = new PcmAudioChannel({
+      const audio = new PcmAudioChannel({
         url: source.audio.url,
         sampleRate: source.audio.sampleRate,
         channels: source.audio.channels,
         parsePacket: source.audio.parsePacket,
       });
+      this.audio = audio;
       this.audioSyncMaxDriftMs =
         source.audio.sync === false ? null : (source.audio.sync?.maxDriftMs ?? 150);
-      void this.audio.start().catch((err) => {
+      void audio.start().catch((err) => {
+        if (generation !== this.sessionGeneration || this.audio !== audio) return;
         this.bus.emit(
           'error',
           ctError('NETWORK_ERROR', { fatal: false, detail: `audio: ${String(err)}` })
         );
-        this.audio?.close();
+        audio.close();
         this.audio = null;
       });
     }
@@ -273,6 +277,8 @@ export class CTPlayer {
 
   private stopSession(): void {
     this.sessionGeneration += 1;
+    this.playing = false;
+    this.pendingResponses = null;
     if (this.statsTimer !== null) {
       clearInterval(this.statsTimer);
       this.statsTimer = null;
@@ -282,14 +288,15 @@ export class CTPlayer {
     this.audioSyncMaxDriftMs = null;
     this.health?.stop();
     this.health = null;
-    this.transport?.destroy();
+    const transport = this.transport;
     this.transport = null;
-    this.pipeline?.destroy();
+    transport?.destroy();
+    const pipeline = this.pipeline;
     this.pipeline = null;
+    pipeline?.destroy();
     this.codecDetected = null;
     this.parameterSets.clear();
     this.pipelineNeedsParameters = false;
-    this.playing = false;
     this.lastTransportStats = { bytes: 0, messages: 0 };
   }
 
@@ -356,9 +363,9 @@ export class CTPlayer {
   }
 
   private onFrame(f: EncodedFrame): void {
+    if (!this.playing) return;
     this.health?.markFrame();
     this.framesThisSecond += 1;
-    if (!this.playing) return;
 
     if (this.codecDetected && f.codec !== this.codecDetected) this.parameterSets.clear();
     const parameterTypes = f.codec === 'h265' ? [32, 33, 34] : [7, 8];
@@ -400,19 +407,30 @@ export class CTPlayer {
     if (this.pipeline && this.pipelineNeedsParameters && frame.keyframe) {
       const types = frame.codec === 'h265' ? [32, 33, 34] : [7, 8];
       const missing = types.filter((type) => !frame.nalus.some((nalu) => nalu.type === type));
-      const sets = missing.map((type) => ({ type, data: this.parameterSets.get(type) }));
-      if (sets.every((set) => set.data)) {
+      const sets = types.map((type) => {
+        const nalu = frame.nalus.find((item) => item.type === type);
+        return { type, data: nalu ? frame.data.subarray(nalu.offset, nalu.offset + nalu.size) : this.parameterSets.get(type) };
+      });
+      if (missing.length === 0) {
+        this.pipelineNeedsParameters = false;
+      } else if (sets.every((set) => set.data)) {
         const prefixSize = sets.reduce((size, set) => size + set.data!.length, 0);
         const data = new Uint8Array(prefixSize + frame.data.length);
         const nalus = [] as EncodedFrame['nalus'];
-        let offset = 0;
+        // Keep a leading access-unit delimiter at the start of the access unit.
+        const delimiter = frame.nalus[0];
+        const hasDelimiter = delimiter?.offset === 0 && delimiter.type === (frame.codec === 'h265' ? 35 : 9);
+        const prefixOffset = hasDelimiter ? delimiter.size : 0;
+        data.set(frame.data.subarray(0, prefixOffset));
+        if (hasDelimiter) nalus.push({ ...delimiter });
+        let offset = prefixOffset;
         for (const set of sets) {
           data.set(set.data!, offset);
           nalus.push({ offset, size: set.data!.length, type: set.type });
           offset += set.data!.length;
         }
-        data.set(frame.data, offset);
-        nalus.push(...frame.nalus.map((nalu) => ({ ...nalu, offset: nalu.offset + offset })));
+        data.set(frame.data.subarray(prefixOffset), offset);
+        nalus.push(...frame.nalus.slice(hasDelimiter ? 1 : 0).map((nalu) => ({ ...nalu, offset: nalu.offset + prefixSize })));
         frame = { ...frame, data, nalus };
         this.pipelineNeedsParameters = false;
       }
@@ -440,25 +458,32 @@ export class CTPlayer {
         this.createPipeline(action.tech);
         break;
       case 'restart-tech':
-        this.pipeline?.destroy();
-        this.pipeline = null;
         this.createPipeline(action.tech);
         break;
       case 'request-stream':
         void this.requestStreamSwitch(action.codec);
         break;
-      case 'terminal':
+      case 'terminal': {
+        const generation = this.sessionGeneration;
         this.bus.emit('error', action.error);
+        // Error handlers may synchronously start a replacement session.
+        if (generation !== this.sessionGeneration) break;
+        this.stopSession();
         this.setState('error', action.error.code);
         break;
+      }
     }
   }
 
   private createPipeline(tech: TechKind): void {
     if (!this.render || !this.latency) return;
-    this.pipeline?.destroy();
+    const previous = this.pipeline;
     this.pipeline = null;
+    previous?.destroy();
 
+    const generation = this.sessionGeneration;
+    let pipeline: Pipeline | null = null;
+    const isCurrent = () => this.playing && this.sessionGeneration === generation && this.pipeline === pipeline;
     const ctx: PipelineContext = {
       render: this.render,
       latency: this.latency,
@@ -469,10 +494,12 @@ export class CTPlayer {
         ? { audioClock: { getPts90k: () => this.audio?.playbackPts90k ?? null, maxDriftMs: this.audioSyncMaxDriftMs } }
         : {}),
       onFatal: (code: CTErrorCode, detail?: unknown) => {
+        if (!isCurrent()) return;
         this.bus.emit(
           'error',
           ctError(code, { fatal: false, tech, detail, recovery: 'handled by fallback chain' })
         );
+        if (!isCurrent()) return;
         if (code === 'CODEC_MISMATCH') {
           this.dispatchMachine({ type: 'codec-mismatch' });
         } else {
@@ -480,13 +507,13 @@ export class CTPlayer {
         }
       },
       onReady: () => {
+        if (!isCurrent()) return;
         this.dispatchMachine({ type: 'ready' });
-        if (this.state !== 'error') this.setState('playing');
+        if (isCurrent() && this.state !== 'error') this.setState('playing');
       },
-      onDecodeError: () => this.health?.recordError(),
+      onDecodeError: () => { if (isCurrent()) this.health?.recordError(); },
     };
 
-    let pipeline: Pipeline | null = null;
     if (tech === 'webcodecs') pipeline = new WebCodecsPipeline(ctx);
     else if (tech === 'mse') pipeline = new MsePipeline(ctx);
     else if (tech === 'wasm') pipeline = new WasmPipeline(ctx);
@@ -504,7 +531,7 @@ export class CTPlayer {
     // Re-arm the watchdog for the fresh pipeline: a latched stall must not
     // block escalation when the new pipeline also sees no frames —
     // restart-tech otherwise depends on a frame arriving to clear the latch.
-    this.health?.reset();
+    if (isCurrent()) this.health?.reset();
     log.info(`pipeline created: ${tech}`);
   }
 
@@ -513,6 +540,7 @@ export class CTPlayer {
    * If no listener responds, the request times out, or the host declines, continue fallback or terminate.
    */
   private async requestStreamSwitch(codec: VideoCodec): Promise<void> {
+    const generation = this.sessionGeneration;
     const request: StreamChangeRequest = {
       codec,
       reason: 'codec-mismatch',
@@ -523,10 +551,13 @@ export class CTPlayer {
       this.dispatchMachine({ type: 'stream-declined' });
       return;
     }
-    this.pendingResponses = [];
+    const responses: StreamChangeResponse[] = [];
+    this.pendingResponses = responses;
     this.bus.emit('request-stream', request);
-    const response = await this.waitStreamResponse(5000, this.pendingResponses);
-    this.pendingResponses = null;
+    if (generation !== this.sessionGeneration) return;
+    const response = await this.waitStreamResponse(5000, responses, generation);
+    if (generation !== this.sessionGeneration) return;
+    if (this.pendingResponses === responses) this.pendingResponses = null;
     if (!response || !response.accepted) {
       this.dispatchMachine({ type: 'stream-declined' });
       return;
@@ -548,13 +579,17 @@ export class CTPlayer {
 
   private waitStreamResponse(
     timeoutMs: number,
-    responses: StreamChangeResponse[]
+    responses: StreamChangeResponse[],
+    generation: number
   ): Promise<StreamChangeResponse | null> {
     // The host can call respondStreamChange from the synchronous event callback.
     return new Promise((resolve) => {
       const started = Date.now();
       const poll = setInterval(() => {
-        if (responses.length > 0) {
+        if (generation !== this.sessionGeneration) {
+          clearInterval(poll);
+          resolve(null);
+        } else if (responses.length > 0) {
           clearInterval(poll);
           resolve(responses[0]);
         } else if (Date.now() - started > timeoutMs) {
@@ -597,8 +632,10 @@ export class CTPlayer {
         this.lastTransportStats = { bytes: t.bytes, messages: t.messages };
       }
       // A/V sync uses audio as the master clock and seeks to the live edge when video falls too far behind.
+      // It needs the buffer-distance semantics (MSE only); latencyMs is now the
+      // arrival→display metric and is not comparable against audio.bufferedMs.
       if (this.audio?.active && !this.sourceRef?.audio?.parsePacket && this.audioSyncMaxDriftMs !== null && this.pipeline) {
-        const v = this.pipeline.latencyInfo().latencyMs;
+        const v = this.pipeline.latencyInfo().liveLagMs ?? null;
         const a = this.audio.bufferedMs;
         if (v !== null && v - a > this.audioSyncMaxDriftMs + 200) {
           this.pipeline.seek?.(Number.NaN); // In live mode, seek(NaN) jumps to the live edge.

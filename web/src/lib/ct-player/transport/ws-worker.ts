@@ -1,7 +1,7 @@
 // @ts-nocheck
 /**
- * 传输 Worker：WebSocket 收流 + 内置适配器解析，帧以 transferable 零拷贝回传主线程。
- * 协议见 shared/types.ts 的 WorkerCommand / WorkerEvent。
+ *Transmission Worker: WebSocket stream collection + built-in adapter parsing, frames are transmitted back to the main thread with transferable zero copy.
+ * See WorkerCommand / WorkerEvent in shared/types.ts for the protocol.
  */
 
 import { createBuiltinAdapter } from '../adapters/registry';
@@ -58,6 +58,10 @@ ctx.onmessage = (e: MessageEvent<WorkerCommand>) => {
     case 'disconnect': {
       teardown();
       postStatus({ status: 'closed', code: 1000, reason: 'client-disconnect' });
+      break;
+    }
+    case 'reconnect-stalled': {
+      driver?.reconnectAfterStall();
       break;
     }
     default:

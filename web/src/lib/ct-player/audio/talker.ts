@@ -81,10 +81,10 @@ export class AudioTalker {
       ws.send(i16.buffer);
       this.sentBytes += i16.byteLength;
     };
-    // 每帧上抛 chunkMs 后触发（framesPerChunk / 128 帧 ≈ 每 process 块 128 帧）
+    // Triggered after each frame throws chunkMs (framesPerChunk / 128 frames ≈ 128 frames per process block)
     (this.node as unknown as { parameters?: unknown }).parameters; // no-op
-    // worklet 内 limit 固定 480（10ms@48k），主线程侧按 chunkMs 聚合：
-    // 简化：直接转发 worklet 块（10ms 粒度足够低延迟）
+    // The limit in the worklet is fixed at 480 (10ms@48k), and the main thread aggregates according to chunkMs:
+    // Simplify: forward the worklet block directly (10ms granularity is low enough for low latency)
     void framesPerChunk;
     if (this.ctx.state === 'suspended') await this.ctx.resume().catch(() => undefined);
     log.info(`talk started → ${opts.url}`);

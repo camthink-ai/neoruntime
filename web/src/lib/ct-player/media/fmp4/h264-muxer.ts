@@ -1,5 +1,5 @@
 /**
- * H.264 fMP4 封装（avcC/avc1）。移植自底座项目 h264ToMp4.ts。
+ * H.264 fMP4 encapsulation (avcC/avc1). Ported from base project h264ToMp4.ts.
  */
 
 import {
@@ -13,8 +13,8 @@ import {
 } from './mp4-boxes';
 
 /**
- * AVCDecoderConfigurationRecord（裸 record，非 box）。
- * WebCodecs description 直接使用；MP4 sample entry 由调用方包 box('avcC', ...)。
+ * AVCDecoderConfigurationRecord (bare record, not box).
+ * WebCodecs description is used directly; MP4 sample entry is packaged by the caller box('avcC', ...).
  */
 export function buildAvcConfigurationRecord(sps: Uint8Array, pps: Uint8Array): Uint8Array {
   const content = new Uint8Array(11 + sps.length + pps.length);

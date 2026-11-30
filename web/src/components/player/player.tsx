@@ -98,7 +98,7 @@ export default function Player({
   });
   const [streamStats, setStreamStats] = useState({
     fps: 0,
-    latency: 0,
+    latency: null as number | null,
     bandwidth: 0,
   });
   const [isControlPanel, setIsControlPanel] = useState(false);
@@ -408,7 +408,7 @@ export default function Player({
       const fps = packetsPerSecond || currentPackets;
 
       const stats = videoRendererInstance.current?.getStats?.();
-      const latency = stats?.latency ?? 0;
+      const latency = stats?.latency ?? null;
       const bandwidth = stats?.bandwidth ?? 0;
 
       setStreamStats({ fps, latency, bandwidth });
@@ -717,7 +717,7 @@ export default function Player({
                   {t('sys.device_tool.latency')}:
                 </span>{' '}
                 <span className="text-white">
-                  {streamStats.latency.toFixed(2)}s
+                  {streamStats.latency === null ? '--' : `${streamStats.latency.toFixed(2)}s`}
                 </span>
               </div>
               <div>

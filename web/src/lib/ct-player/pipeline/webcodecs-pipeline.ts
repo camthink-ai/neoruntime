@@ -1,8 +1,8 @@
 // @ts-nocheck
 /**
- * WebCodecs 管道：H.264/H.265 VideoDecoder 直解 + Canvas 渲染。
- * 解码器突发输出按时间槽呈现，
- * 使用短时展示缓冲吸收抖动，队列过长时丢旧帧重新锚定。
+ * WebCodecs pipeline: H.264/H.265 VideoDecoder direct solution + Canvas rendering.
+ * Decoder burst output is presented in time slots,
+ * Use short-term display buffering to absorb jitter, and drop old frames and re-anchor when the queue is too long.
  */
 
 import type { EncodedFrame } from '../shared/types';
@@ -15,17 +15,20 @@ import { hevcCodecString, parseHevcSpsPtl } from '../media/fmp4/hevc-muxer';
 import { concatBytes } from '../adapters/base';
 import { createLogger } from '../shared/log';
 import { DrawTiming } from './draw-timing';
+import { LatencyTracker } from './latency-tracker';
 
 const log = createLogger('webcodecs-pipeline');
 
-/** 解码队列背压阈值：超过后丢弃非关键帧 */
+/** Decoding queue back pressure threshold: discard non-key frames after exceeding */
 const DECODE_QUEUE_CAP = 8;
 /**
- * 解码输出时间戳回退容忍上限（µs）。设备按解码序推流（PTS 为显示序）时
- * 输出时间戳常态化回退（实测最大 ~333ms）——属显示序重排信号，按 dueMs
- * 有序插入即可；超过此值才视为时间轴重启（流切换/回绕）重新锚定。
+ * Decoding output timestamp fallback tolerance upper limit (µs). When the device pushes streams in decoding order (PTS is display order)
+ * Normalized fallback of output timestamp (measured maximum ~333ms) - it is a display sequence re-arrangement signal, press dueMs
+ * Orderly insertion is enough; when this value is exceeded, the timeline is considered to be restarted (stream switching/winding) and re-anchored.
  */
 const REORDER_BACKTRACK_REANCHOR_US = 500_000;
+/** Maximum scheduling lead beyond the configured live jitter buffer. */
+const MAX_LIVE_PRESENT_LEAD_MS = 1500;
 
 export class WebCodecsPipeline implements Pipeline {
   readonly tech = 'webcodecs';
@@ -77,12 +80,15 @@ export class WebCodecsPipeline implements Pipeline {
   private readonly drawTiming = new DrawTiming();
   private statsData: PipelineStats = { framesIn: 0, framesOut: 0, dropped: 0 };
 
-  // 展示调度器状态
+  //Show scheduler status
   private presentQueue: { frame: VideoFrame; dueMs: number }[] = [];
   private renderEpochMs: number | null = null;
   private renderBaseUs: number | null = null;
   private lastChunkTsUs: number | null = null;
   private presentTimer: number | null = null;
+  /** Track submission time by chunk timestamp (microseconds). */
+  private readonly latency = new LatencyTracker();
+  private arrivalByTs = new Map<number, number>();
 
   constructor(private readonly ctx: PipelineContext) {}
 
@@ -133,13 +139,13 @@ export class WebCodecsPipeline implements Pipeline {
       if (this.sps && this.pps) {
         this.configureDecoder(this.sps, this.pps);
       } else {
-        return; // 等参数集
+        return; //etc parameter set
       }
-      if (!this.decoder) return; // configure 失败已走 onFatal
+      if (!this.decoder) return; // configure failed and gone onFatal
     } else if (frame.codec === 'h264' && this.sps && this.pps) {
-      // 跟踪 in-band 参数集变化（旋转/其他客户端重配分辨率）：frameToAvcc
-      // 会剥掉参数集，解码器若沿用旧 avcC 解新流必然花屏——检测到变化即
-      // 重建 description 重新 configure，并等新几何的 IDR 再恢复解码。
+      // Track in-band parameter set changes (rotation/resolution reconfiguration by other clients): frameToAvcc
+      // The parameter set will be stripped off. If the decoder continues to use the old avcC to decode the new stream, the screen will be blurred - the change will be detected.
+      // Rebuild description, reconfigure, and wait for the IDR of the new geometry before resuming decoding.
       let sps: Uint8Array | null = null;
       let pps: Uint8Array | null = null;
       for (const nal of frame.nalus) {
@@ -149,7 +155,7 @@ export class WebCodecsPipeline implements Pipeline {
         else if (nal.type === 8 && !bytesEqual(this.pps, payload)) pps = payload;
       }
       if (sps || pps) {
-        if (!this.reconfigureDecoder(sps ?? this.sps, pps ?? this.pps)) return; // 重配失败已走 onFatal，可能已切换/销毁管道
+        if (!this.reconfigureDecoder(sps ?? this.sps, pps ?? this.pps)) return; //Reconfiguration failed and onFatal has gone, the pipe may have been switched/destroyed
       }
     }
 
@@ -158,7 +164,7 @@ export class WebCodecsPipeline implements Pipeline {
     if (!hasSlice) return;
     // Hidden live sessions deliberately skip decoding, not a decoder/network failure.
     if (this.background) { this.hasKey = false; return; }
-    // 一旦丢掉参考帧，后续 delta 帧可能依赖它，必须等下一个关键帧。
+    // Once a reference frame is lost, subsequent delta frames may depend on it and must wait for the next keyframe.
     if (this.decoder.decodeQueueSize > DECODE_QUEUE_CAP && !keyframe) {
       this.hasKey = false;
       this.statsData.dropped += 1;
@@ -173,8 +179,8 @@ export class WebCodecsPipeline implements Pipeline {
     }
 
     const timing = this.clock.next(frame.pts90k);
-    // MediaClock 统一裁决：PTS 细粒度→真实相对 PTS；粗粒度/缺失→到达节奏合成轨
-    // （秒级粗粒度 PTS 直接用会造成每秒一次 1s 的呈现跳变 = 成串出帧卡顿）
+    // Use relative PTS when fine-grained, otherwise use the arrival-based synthetic timeline.
+    // (Using second-level coarse-grained PTS directly will cause a 1s presentation jump per second = a series of outgoing frame freezes)
     const timestampUs = Math.round((timing.ptsRelative * 1000) / 90);
 
     // No HEVC description means Annex B. Include all parameter sets on every
@@ -187,6 +193,7 @@ export class WebCodecsPipeline implements Pipeline {
     if (data.length === 0) return;
 
     try {
+      this.rememberArrival(timestampUs);
       this.decoder.decode(
         new EncodedVideoChunk({
           type: keyframe ? 'key' : 'delta',
@@ -200,6 +207,24 @@ export class WebCodecsPipeline implements Pipeline {
       this.ctx.onDecodeError?.();
       this.ctx.onFatal('DECODE_ERROR', err);
     }
+  }
+
+  /** Record submission time and bound storage when frames are dropped. */
+  private rememberArrival(tsUs: number): void {
+    this.arrivalByTs.set(tsUs, performance.now());
+    if (this.arrivalByTs.size > 512) {
+      const it = this.arrivalByTs.keys();
+      for (let i = 0; i < 128; i++) {
+        const k = it.next();
+        if (k.done) break;
+        this.arrivalByTs.delete(k.value);
+      }
+    }
+  }
+
+  private clearArrivals(): void {
+    this.arrivalByTs.clear();
+    this.latency.reset();
   }
 
   private collectHevc(frame: EncodedFrame): void {
@@ -294,8 +319,8 @@ export class WebCodecsPipeline implements Pipeline {
     }
   }
 
-  /** in-band SPS/PPS 变化：reset 丢弃旧几何在途输出，重建 avcC 后等下一个 IDR。
-   * 返回 false 表示重配失败已触发 onFatal（管道可能已被降级链销毁），调用方须立即中止提交。 */
+  /** in-band SPS/PPS changes: reset discards old geometry in-flight output, rebuilds avcC and waits for the next IDR.
+   * Returning false indicates that reconfiguration failure has triggered onFatal (the pipe may have been destroyed by the downgrade chain), and the caller must abort the submission immediately. */
   private reconfigureDecoder(sps: Uint8Array, pps: Uint8Array): boolean {
     if (!this.decoder) return false;
     try {
@@ -320,7 +345,7 @@ export class WebCodecsPipeline implements Pipeline {
     }
   }
 
-  // ---- 展示调度器（移植自底座 webcodecsPlayer） ----
+  // ---- Display scheduler (ported from base webcodecsPlayer) ----
 
   private enqueueFrame(frame: VideoFrame): void {
     if (this.background || !this.presenting || !this.ctx2d || !this.canvas) {
@@ -335,7 +360,7 @@ export class WebCodecsPipeline implements Pipeline {
       this.lastChunkTsUs === null ||
       backtrackUs > REORDER_BACKTRACK_REANCHOR_US
     ) {
-      // 首帧 / 大回退（时间轴重启、90kHz 回绕）：重新锚定
+      // First frame / big rollback (timeline restart, 90kHz wraparound): re-anchor
       this.renderBaseUs = frame.timestamp;
       this.renderEpochMs = now + this.ctx.latency.jitterBufferMs;
       this.lastChunkTsUs = frame.timestamp;
@@ -344,9 +369,9 @@ export class WebCodecsPipeline implements Pipeline {
       this.schedulePresent();
       return;
     }
-    // 小幅回退 = 解码序流的显示重排。乱序流首帧常是组内最大 PTS：若锚点
-    // 基点钉在它上面，后到的更早 PTS 帧 due 会落在过去而被过期折叠丢弃——
-    // 把基点下移到更早 PTS 并按新映射重算队列（首帧显示于 now+jitter）。
+    // Small rollback = display rearrangement of decoding sequence. The first frame of the out-of-order stream is always the largest PTS in the group: if the anchor
+    // The base point is nailed to it, and the later and earlier PTS frame due will fall in the past and be discarded by the expired fold——
+    // Move the base point down to an earlier PTS and recalculate the queue according to the new mapping (first frame is shown at now+jitter).
     if (frame.timestamp < this.renderBaseUs) {
       this.renderBaseUs = frame.timestamp;
       this.renderEpochMs = now + this.ctx.latency.jitterBufferMs;
@@ -357,7 +382,17 @@ export class WebCodecsPipeline implements Pipeline {
     if (backtrackUs <= 0) this.lastChunkTsUs = frame.timestamp;
 
     let dueMs = this.renderEpochMs + (frame.timestamp - this.renderBaseUs) / 1000;
-    // 长时间断流后重新建立缓冲，避免新到的帧全部立即呈现。
+    if (this.ctx.mode === 'live' && dueMs - now > this.ctx.latency.jitterBufferMs + MAX_LIVE_PRESENT_LEAD_MS) {
+      // A reconnect may replay an old cached IDR before current timestamps.
+      // Discard the stale timeline instead of waiting for the clock to catch up.
+      this.statsData.dropped += this.presentQueue.length;
+      this.drainPresentQueue();
+      this.renderBaseUs = frame.timestamp;
+      this.renderEpochMs = now + this.ctx.latency.jitterBufferMs;
+      this.lastChunkTsUs = frame.timestamp;
+      dueMs = this.renderEpochMs;
+    }
+    // Re-establish the buffer after a long interruption to prevent all newly arrived frames from being presented immediately.
     if (this.presentQueue.length === 0 && dueMs < now - this.ctx.latency.jitterBufferMs) {
       this.renderBaseUs = frame.timestamp;
       this.renderEpochMs = now + this.ctx.latency.jitterBufferMs;
@@ -367,8 +402,8 @@ export class WebCodecsPipeline implements Pipeline {
     while (idx > 0 && this.presentQueue[idx - 1].dueMs > dueMs) idx--;
     this.presentQueue.splice(idx, 0, { frame, dueMs });
 
-    // 生产跑赢呈现时钟：丢旧帧并锚定到最新（保持贴 live edge）。
-    // 队列按 dueMs 有序，newest 即按 PTS 最新（乱序流折叠后短暂乱序属可接受的追边代价）
+    // Produce beat rendering clock: drop old frames and anchor to latest (keep sticking to live edge).
+    // The queue is ordered according to dueMs, and the latest is the latest according to PTS (a brief disorder after the out-of-order flow is folded is an acceptable edge chasing cost)
     if (this.presentQueue.length > this.ctx.latency.maxPendingFrames) {
       const newest = this.presentQueue.pop()!;
       for (const item of this.presentQueue) item.frame.close();
@@ -388,7 +423,7 @@ export class WebCodecsPipeline implements Pipeline {
     this.presentTimer = window.setTimeout(() => {
       this.presentTimer = null;
       const now = performance.now();
-      // 呈现所有到槽的帧；多帧同时过期时收敛到最新
+      // Present all frames to the slot; converge to the latest when multiple frames expire at the same time
       while (this.presentQueue.length > 0 && this.presentQueue[0].dueMs <= now) {
         const item = this.presentQueue.shift();
         if (!item) break;
@@ -440,8 +475,13 @@ export class WebCodecsPipeline implements Pipeline {
     const drawX = (cssW - drawW) / 2;
     const drawY = (cssH - drawH) / 2;
     c.drawImage(frame, drawX, drawY, drawW, drawH);
-    // 供快照裁剪：记录画面在 backing store 中的精确矩形（设备像素）。
+    // For snapshot cropping: record the exact rectangle (device pixels) of the screen in the backing store.
     this.ctx.render.setContentRect({ x: drawX * dpr, y: drawY * dpr, w: drawW * dpr, h: drawH * dpr });
+    const arrival = this.arrivalByTs.get(frame.timestamp);
+    if (arrival !== undefined) {
+      this.arrivalByTs.delete(frame.timestamp);
+      this.latency.record(arrival, performance.now());
+    }
     this.statsData.videoSize = { width: frame.displayWidth, height: frame.displayHeight };
     this.drawTiming.record(performance.now());
     frame.close();
@@ -476,7 +516,7 @@ export class WebCodecsPipeline implements Pipeline {
   }
 
   latencyInfo(): { latencyMs: number | null; bufferedMs: number | null } {
-    return { latencyMs: null, bufferedMs: null };
+    return { latencyMs: this.latency.snapshot(performance.now()), bufferedMs: null };
   }
 
   destroy(): void {
@@ -503,5 +543,6 @@ export class WebCodecsPipeline implements Pipeline {
     this.vps = null;
     this.hevcCodec = null;
     this.hasKey = false;
+    this.clearArrivals();
   }
 }

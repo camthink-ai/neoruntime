@@ -39,7 +39,7 @@ export class ReconnectController {
     return this.attemptCount;
   }
 
-  /** 宿主主动关闭：后续 onClose 一律上报不重连。 */
+  /** The host actively closes: subsequent onClose will be reported and will not be reconnected. */
   markManual(): void {
     this.manual = true;
   }
@@ -64,7 +64,7 @@ export class ReconnectController {
 
     const now = this.now();
     if (this.firstRetryAt === null) this.firstRetryAt = now;
-    // 窗口滑过：计数归零重新累积
+    // Window slides over: Count returns to zero and re-accumulates
     if (now - this.firstRetryAt >= this.policy.windowMs) {
       this.attemptCount = 0;
       this.firstRetryAt = now;

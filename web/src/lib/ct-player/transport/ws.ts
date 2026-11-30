@@ -1,6 +1,6 @@
 /**
- * Transport 门面：内置适配器走 Worker（收流+解析不占主线程），
- * 自定义适配器工厂 / Worker 不可用时回退主线程驱动。
+ * Transport facade: Built-in adapter runs through Worker (stream collection + parsing does not occupy the main thread),
+ * Fallback to the main thread driver when the custom adapter factory/Worker is unavailable.
  */
 
 import type {
@@ -48,7 +48,13 @@ export class WsTransport {
     return { ...this.stats };
   }
 
-  /** 解析 AdapterRef → 内置描述符（可 Worker 化）或自定义工厂。 */
+  reconnectAfterStall(): void {
+    if (this.destroyed) return;
+    if (this.worker) this.worker.postMessage({ cmd: 'reconnect-stalled' } satisfies WorkerCommand);
+    else this.driver?.reconnectAfterStall();
+  }
+
+  /** Parse AdapterRef → built-in descriptor (workerizable) or custom factory. */
   private resolveAdapter(ref: AdapterRef): { descriptor: AdapterDescriptorLike } | { factory: () => Promise<SourceAdapter> } {
     if (typeof ref === 'string') return { descriptor: { name: ref, options: undefined } };
     if (typeof ref === 'function') return { factory: async () => {
@@ -91,7 +97,7 @@ export class WsTransport {
       const msg = e.data;
       if (!msg) return;
       if (msg.ev === 'status') {
-        // Worker 存活期间发生未捕获异常（onerror）时转主线程兜底
+        // When an uncaught exception (onerror) occurs during the survival of the Worker, it will be redirected to the main thread.
         this.emitStatus(msg.status);
       } else if (msg.ev === 'frame') {
         this.emitFrame(msg.frame);
@@ -160,7 +166,7 @@ export class WsTransport {
   close(): void {
     if (this.worker) {
       this.worker.postMessage({ cmd: 'disconnect' } satisfies WorkerCommand);
-      // 给 worker 一点时间优雅关闭，然后强制终止
+      // Give the worker some time to shut down gracefully and then forcefully terminate it
       setTimeout(() => this.stopWorker(), 250);
     }
     this.driver?.stop();

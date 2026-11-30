@@ -96,6 +96,9 @@ export function singleAvccToAnnexB(data: Uint8Array): Uint8Array | null {
 export class NaluFramer {
   private buf: Uint8Array = new Uint8Array(0);
   private pendingAu: NaluRecord[] = [];
+  /** Preserve a possible H.264 PPS until a subsequent SPS identifies the codec. */
+  private pendingH264Pps: Uint8Array[] = [];
+  private pendingH264PpsBytes = 0;
   private readonly framing: 'stream' | 'message';
   private readonly maxBufferBytes: number;
   private seq = 0;
@@ -119,6 +122,7 @@ export class NaluFramer {
     this.codecInternal = null;
     this.lastSps = null;
     this.pendingAu = [];
+    this.clearPendingH264Pps();
   }
 
   /**
@@ -130,6 +134,7 @@ export class NaluFramer {
     if (this.buf.length > this.maxBufferBytes) {
       this.buf = new Uint8Array(0);
       this.pendingAu = [];
+      this.clearPendingH264Pps();
       return [];
     }
     const scanned = scanAnnexBNalus(this.buf);
@@ -145,8 +150,8 @@ export class NaluFramer {
     for (const n of scanned) {
       if (n.partial) continue;
       this.feedNalu(n, frames, ts);
-      // 关闭的 AU 记录持有旧缓冲的视图（旧缓冲仍被引用，GC 安全），
-      // 无需回退 keepFrom——回退会让 endMessage 重复喂数据
+      // Closed AU record holds view of old buffer (old buffer is still referenced, GC safe),
+      // No need to roll back keepFrom - rolling back will make endMessage repeatedly feed data
     }
     this.buf = keepFrom < this.buf.length ? this.buf.slice(keepFrom) : new Uint8Array(0);
     return frames;
@@ -178,18 +183,29 @@ export class NaluFramer {
     if (n.payloadLen <= 0) return false;
     if (this.codecInternal === null) {
       const hint = nalCodecHint(n.rawHeader);
-      if (!hint) return false; // Discard unclassifiable NAL units until parameter sets identify the codec.
+      if (!hint) {
+        if ((n.rawHeader & 0x80) === 0 && (n.rawHeader & 0x1f) === 8 && (n.rawHeader & 0x60) !== 0) {
+          const payload = this.buf.slice(n.header, n.header + n.payloadLen);
+          this.pendingH264Pps.push(payload);
+          this.pendingH264PpsBytes += payload.length;
+          while (this.pendingH264PpsBytes > this.maxBufferBytes || this.pendingH264Pps.length > 256) {
+            this.pendingH264PpsBytes -= this.pendingH264Pps.shift()!.length;
+          }
+        }
+        return false;
+      }
       this.codecInternal = hint;
+      if (hint !== 'h264') this.clearPendingH264Pps();
     }
     const codec = this.codecInternal;
     const type = codec === 'h264' ? n.rawHeader & 0x1f : (n.rawHeader >> 1) & 0x3f;
     const vcl = codec === 'h264' ? isH264Vcl(type) : isHevcVcl(type);
 
     let closedAu = false;
-    // "新 VCL 到来即关闭上一个 AU"的启发式仅适用于无边界字节流（stream
-    // framing）。message framing 每条消息即一个完整 AU（relay 整帧打包），
-    // 多 slice 图像的各 slice 会连续出现——此时必须保持累积等到 endMessage
-    // 一起发出，否则同一 PTS 的半截图像会被当作独立帧提交给解码器。
+    // The heuristic "Close the previous AU when a new VCL arrives" only applies to unbounded byte streams (stream
+    //framing). message framing Each message is a complete AU (relay whole frame packaging),
+    // Each slice of a multi-slice image will appear continuously - at this time, accumulation must be maintained until endMessage
+    //Emitted together, otherwise half-images of the same PTS will be submitted to the decoder as independent frames.
     if (this.framing === 'stream' && vcl && this.pendingAu.some((r) => r.vcl)) {
       const frame = this.emitPending(ts);
       if (frame) frames.push(frame);
@@ -200,7 +216,16 @@ export class NaluFramer {
       type,
       vcl,
     });
+    if (codec === 'h264' && type === 7 && this.pendingH264Pps.length) {
+      for (const payload of this.pendingH264Pps) this.pendingAu.push({ payload, type: 8, vcl: false });
+      this.clearPendingH264Pps();
+    }
     return closedAu;
+  }
+
+  private clearPendingH264Pps(): void {
+    this.pendingH264Pps = [];
+    this.pendingH264PpsBytes = 0;
   }
 
   private emitPending(ts?: FramerTimestamp): EncodedFrame | null {

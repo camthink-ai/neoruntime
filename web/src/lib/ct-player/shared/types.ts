@@ -62,7 +62,7 @@ export interface CTStats {
   bitrateKBps: number;
   /** Bytes received. */
   bytes: number;
-  /** MSE buffer end minus playback position in milliseconds, excluding end-to-end latency; null for other pipelines. */
+  /** Wall-clock time from an encoded frame entering the pipeline to being displayed, in milliseconds (median over a recent window); null while stalled or in playback mode. */
   latencyMs: number | null;
   /** Span in milliseconds from the first MSE buffered range start to the last range end, including any gaps. */
   bufferedMs: number | null;
@@ -157,7 +157,8 @@ export type WorkerCommand =
       adapter: AdapterDescriptor;
       reconnect?: Partial<ReconnectPolicy>;
     }
-  | { cmd: 'disconnect' };
+  | { cmd: 'disconnect' }
+  | { cmd: 'reconnect-stalled' };
 
 export type WorkerEvent =
   | { ev: 'status'; status: TransportStatus }

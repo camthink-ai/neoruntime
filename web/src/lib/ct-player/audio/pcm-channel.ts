@@ -108,11 +108,16 @@ export class PcmAudioChannel {
   async start(): Promise<void> {
     if (this.closed) return;
     const Ctx = window.AudioContext;
-    this.ctx = new Ctx({ sampleRate: this.sampleRate });
+    const ctx = new Ctx({ sampleRate: this.sampleRate });
+    this.ctx = ctx;
     const blobUrl = URL.createObjectURL(new Blob([WORKLET_SRC], { type: 'application/javascript' }));
-    await this.ctx.audioWorklet.addModule(blobUrl);
-    URL.revokeObjectURL(blobUrl);
-    this.node = new AudioWorkletNode(this.ctx, 'ct-pcm', { outputChannelCount: [1] });
+    try {
+      await ctx.audioWorklet.addModule(blobUrl);
+    } finally {
+      URL.revokeObjectURL(blobUrl);
+    }
+    if (this.closed) return;
+    this.node = new AudioWorkletNode(ctx, 'ct-pcm', { outputChannelCount: [1] });
     this.node.port.onmessage = (event: MessageEvent) => {
       const msg = event.data;
       if (msg?.ev === 'clock' && Number.isFinite(msg.pts90k) && Number.isFinite(msg.contextTime)) {
@@ -123,10 +128,11 @@ export class PcmAudioChannel {
       cmd: 'config',
       prebufferFrames: Math.round((this.sampleRate * this.prebufferMs) / 1000),
     });
-    this.node.connect(this.ctx.destination);
-    if (this.ctx.state === 'suspended') await this.ctx.resume().catch(() => undefined);
+    this.node.connect(ctx.destination);
+    if (ctx.state === 'suspended') await ctx.resume().catch(() => undefined);
+    if (this.closed) return;
     this.connect();
-    // 主线程泵：环缓冲 → worklet（限幅防 worklet 内积压）
+    // Main thread pump: ring buffer → worklet (limiting to prevent backlog in worklet)
     this.timer = setInterval(() => this.pump(), 100);
   }
 
@@ -173,7 +179,7 @@ export class PcmAudioChannel {
 
   private pump(): void {
     if (!this.node || this.closed) return;
-    // worklet 端自带预缓冲与上限，主线程按到达顺序转发即可
+    // The worklet side has its own pre-buffering and upper limit, and the main thread can forward it in the order of arrival.
     while (this.ring.bufferedFrames > 0) {
       const chunk = this.ring.pull(this.ring.bufferedFrames)!;
       this.node.port.postMessage({ chunk }, [chunk.buffer]);
