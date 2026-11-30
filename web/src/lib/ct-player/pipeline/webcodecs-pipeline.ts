@@ -27,6 +27,8 @@ const DECODE_QUEUE_CAP = 8;
  * Orderly insertion is enough; when this value is exceeded, the timeline is considered to be restarted (stream switching/winding) and re-anchored.
  */
 const REORDER_BACKTRACK_REANCHOR_US = 500_000;
+/** Maximum scheduling lead beyond the configured live jitter buffer. */
+const MAX_LIVE_PRESENT_LEAD_MS = 1500;
 
 export class WebCodecsPipeline implements Pipeline {
   readonly tech = 'webcodecs';
@@ -380,6 +382,16 @@ export class WebCodecsPipeline implements Pipeline {
     if (backtrackUs <= 0) this.lastChunkTsUs = frame.timestamp;
 
     let dueMs = this.renderEpochMs + (frame.timestamp - this.renderBaseUs) / 1000;
+    if (this.ctx.mode === 'live' && dueMs - now > this.ctx.latency.jitterBufferMs + MAX_LIVE_PRESENT_LEAD_MS) {
+      // A reconnect may replay an old cached IDR before current timestamps.
+      // Discard the stale timeline instead of waiting for the clock to catch up.
+      this.statsData.dropped += this.presentQueue.length;
+      this.drainPresentQueue();
+      this.renderBaseUs = frame.timestamp;
+      this.renderEpochMs = now + this.ctx.latency.jitterBufferMs;
+      this.lastChunkTsUs = frame.timestamp;
+      dueMs = this.renderEpochMs;
+    }
     // Re-establish the buffer after a long interruption to prevent all newly arrived frames from being presented immediately.
     if (this.presentQueue.length === 0 && dueMs < now - this.ctx.latency.jitterBufferMs) {
       this.renderBaseUs = frame.timestamp;
