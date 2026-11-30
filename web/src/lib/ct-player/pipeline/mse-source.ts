@@ -149,10 +149,17 @@ export class MseSource {
     this.updateend = 1;
     const sb = this.sourceBuffer;
     if (!sb || !this.mediaSource || this.mediaSource.readyState !== 'open') return;
-    if (this.suspended || this.playbackMode) return; // Playback: No frame chasing
+    if (this.playbackMode) {
+      this.flushQueue();
+      return;
+    }
+    if (this.suspended) return;
     try {
       const buffered = sb.buffered;
-      if (buffered.length === 0) return;
+      if (buffered.length === 0) {
+        this.flushQueue();
+        return;
+      }
       const lagSec = buffered.end(buffered.length - 1) - this.video.currentTime;
       const now = performance.now();
 
@@ -196,7 +203,7 @@ export class MseSource {
     if (this.frameBuffer.length === 0) return;
 
     // Queue upper limit: 30% of the oldest ones will be lost if the limit is exceeded (anti-backend/unbounded growth of backlog during lag)
-    if (this.frameBuffer.length > this.params.maxPendingFrames) {
+    if (!this.playbackMode && this.frameBuffer.length > this.params.maxPendingFrames) {
       const drop = Math.floor(this.params.maxPendingFrames * 0.3);
       this.frameBuffer.splice(0, drop);
     }
@@ -212,7 +219,7 @@ export class MseSource {
     try {
       sb.appendBuffer(merged);
       this.updateend = 0;
-      if (this.video.paused) {
+      if (this.video.paused && !this.suspended) {
         this.video.play().then(() => {
           if (!this.started) {
             this.started = true;
@@ -300,7 +307,7 @@ export class MseSource {
     // Playback mode: Data must also be continuously poured into the background (full buffering for seek); background discarding is done only during live broadcast.
     if (!this.playbackMode && (this.suspended || document.hidden) && this.mediaSource) return;
     this.lastInputAt = Date.now();
-    if (this.frameBuffer.length > this.params.maxPendingFrames) {
+    if (!this.playbackMode && this.frameBuffer.length > this.params.maxPendingFrames) {
       const drop = Math.floor(this.params.maxPendingFrames * 0.3);
       this.frameBuffer.splice(0, drop);
     }
@@ -393,6 +400,16 @@ export class MseSource {
       };
     } catch {
       return { latencyMs: null, bufferedMs: null };
+    }
+  }
+
+  /** Offset applied by SourceBuffer to timestamps in the current coded-frame group. */
+  timestampOffsetMs(): number | null {
+    try {
+      const offset = this.sourceBuffer?.timestampOffset;
+      return offset !== undefined && Number.isFinite(offset) ? offset * 1000 : null;
+    } catch {
+      return null;
     }
   }
 

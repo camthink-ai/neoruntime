@@ -400,19 +400,30 @@ export class CTPlayer {
     if (this.pipeline && this.pipelineNeedsParameters && frame.keyframe) {
       const types = frame.codec === 'h265' ? [32, 33, 34] : [7, 8];
       const missing = types.filter((type) => !frame.nalus.some((nalu) => nalu.type === type));
-      const sets = missing.map((type) => ({ type, data: this.parameterSets.get(type) }));
-      if (sets.every((set) => set.data)) {
+      const sets = types.map((type) => {
+        const nalu = frame.nalus.find((item) => item.type === type);
+        return { type, data: nalu ? frame.data.subarray(nalu.offset, nalu.offset + nalu.size) : this.parameterSets.get(type) };
+      });
+      if (missing.length === 0) {
+        this.pipelineNeedsParameters = false;
+      } else if (sets.every((set) => set.data)) {
         const prefixSize = sets.reduce((size, set) => size + set.data!.length, 0);
         const data = new Uint8Array(prefixSize + frame.data.length);
         const nalus = [] as EncodedFrame['nalus'];
-        let offset = 0;
+        // Keep a leading access-unit delimiter at the start of the access unit.
+        const delimiter = frame.nalus[0];
+        const hasDelimiter = delimiter?.offset === 0 && delimiter.type === (frame.codec === 'h265' ? 35 : 9);
+        const prefixOffset = hasDelimiter ? delimiter.size : 0;
+        data.set(frame.data.subarray(0, prefixOffset));
+        if (hasDelimiter) nalus.push({ ...delimiter });
+        let offset = prefixOffset;
         for (const set of sets) {
           data.set(set.data!, offset);
           nalus.push({ offset, size: set.data!.length, type: set.type });
           offset += set.data!.length;
         }
-        data.set(frame.data, offset);
-        nalus.push(...frame.nalus.map((nalu) => ({ ...nalu, offset: nalu.offset + offset })));
+        data.set(frame.data.subarray(prefixOffset), offset);
+        nalus.push(...frame.nalus.slice(hasDelimiter ? 1 : 0).map((nalu) => ({ ...nalu, offset: nalu.offset + prefixSize })));
         frame = { ...frame, data, nalus };
         this.pipelineNeedsParameters = false;
       }

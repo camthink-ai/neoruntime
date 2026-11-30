@@ -62,6 +62,7 @@ export class MsePipeline implements Pipeline {
   private readonly latency = new LatencyTracker();
   private arrivals: { mediaMs: number; at: number }[] = [];
   private lastSampledArrival: { mediaMs: number; at: number } | null = null;
+  private lastTimestampOffsetMs: number | null = null;
 
   constructor(private readonly ctx: PipelineContext) {}
 
@@ -198,23 +199,37 @@ export class MsePipeline implements Pipeline {
         : (t: number) => isHevcVcl(t);
     const sample = frameToAvcc(frame, filter);
     if (sample.length === 0) return;
-    this.rememberArrival(timing.dts / 90);
+    this.rememberArrival(timing.ptsRelative / 90);
     const segment = this.muxer.createMediaSegment(sample, frame.keyframe, timing.dts, timing.cto);
     source.append(segment);
     this.statsData.framesOut += 1;
   }
 
-  /** Record the decode timestamp and arrival time of an access unit. */
+  /** Index arrival times by presentation timestamp, including reordered frames. */
   private rememberArrival(mediaMs: number): void {
     const at = performance.now();
-    this.arrivals.push({ mediaMs, at });
-    while (this.arrivals.length > 900) this.arrivals.shift();
-    while (this.arrivals.length > 0 && at - this.arrivals[0].at > 20_000) this.arrivals.shift();
+    this.arrivals = this.arrivals.filter(entry => at - entry.at <= 20_000);
+    if (this.arrivals.length >= 900) {
+      let oldest = 0;
+      for (let i = 1; i < this.arrivals.length; i++) {
+        if (this.arrivals[i].at < this.arrivals[oldest].at) oldest = i;
+      }
+      this.arrivals.splice(oldest, 1);
+    }
+    let lo = 0;
+    let hi = this.arrivals.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (this.arrivals[mid].mediaMs <= mediaMs) lo = mid + 1;
+      else hi = mid;
+    }
+    this.arrivals.splice(lo, 0, { mediaMs, at });
   }
 
   private clearArrivals(): void {
     this.arrivals = [];
     this.lastSampledArrival = null;
+    this.lastTimestampOffsetMs = null;
     this.latency.reset();
   }
 
@@ -242,8 +257,17 @@ export class MsePipeline implements Pipeline {
       return { latencyMs: this.latency.snapshot(performance.now()), bufferedMs: info.bufferedMs, liveLagMs: info.latencyMs };
     }
     const now = performance.now();
-    const mediaMs = video.currentTime * 1000;
-    // Find the latest recorded decode timestamp at or before the playhead.
+    const offsetMs = this.source?.timestampOffsetMs() ?? 0;
+    if (this.lastTimestampOffsetMs !== null && Math.abs(offsetMs - this.lastTimestampOffsetMs) > 0.001) {
+      // Older buffered frames may belong to another coded-frame group. Do not
+      // associate them with arrivals from the new timestamp mapping.
+      this.clearArrivals();
+      this.lastTimestampOffsetMs = offsetMs;
+      return { latencyMs: null, bufferedMs: info.bufferedMs, liveLagMs: info.latencyMs };
+    }
+    this.lastTimestampOffsetMs = offsetMs;
+    const mediaMs = video.currentTime * 1000 - offsetMs;
+    // Find the latest presentation timestamp at or before the playhead.
     let lo = 0;
     let hi = this.arrivals.length - 1;
     let idx = -1;
