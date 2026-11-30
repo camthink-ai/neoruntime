@@ -98,17 +98,17 @@ export function scanAnnexBNalus(data: Uint8Array): ScannedNalu[] {
 
 /**
  * Codec hint for a single NALU header (ported from base project sniffCodecIfUnknown).
- * SPS/PPS/VPS byte characteristics are clear; slice NALU is ambiguous, return null and the upper layer inherits the known state.
+ * An H.264 PPS header can also be an HEVC NAL header, so only an SPS can
+ * establish H.264 here. Slice headers are also ambiguous.
  */
 export function nalCodecHint(rawHeader: number): VideoCodec | null {
   if (rawHeader & 0x80) return null; // forbidden_zero_bit must be 0
   const h264t = rawHeader & 0x1f;
   const h264Ref = (rawHeader >> 5) & 0x3;
   const hevcT = (rawHeader >> 1) & 0x3f;
-  // h264 parameter set: type 7/8 and ref_idc>0. The header byte is not necessarily 0x67/0x68——
-  // The measured device (WSFS protocol) sends 0x27/0x28 (ref_idc=1), which must be determined according to type semantics.
-  //The lower 5 bits of h265 parameter set header byte 0x40/0x42/0x44 are 0/2/4, which does not conflict with type 7/8.
-  if (h264Ref > 0 && (h264t === 7 || h264t === 8)) return 'h264';
+  // A PPS header such as 0x28 can also be an HEVC IDR_N_LP header.
+  // Wait for an SPS rather than committing to H.264 from a PPS alone.
+  if (h264Ref > 0 && h264t === 7) return 'h264';
   if (hevcT >= 32 && hevcT <= 34) {
     // 6-bit alignment features are stronger than 5-bit ambiguity (h265 parameter set is determined first)
     if (rawHeader === 0x40 || rawHeader === 0x42 || rawHeader === 0x44) return 'h265';

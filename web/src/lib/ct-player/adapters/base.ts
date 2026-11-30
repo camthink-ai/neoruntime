@@ -96,6 +96,9 @@ export function singleAvccToAnnexB(data: Uint8Array): Uint8Array | null {
 export class NaluFramer {
   private buf: Uint8Array = new Uint8Array(0);
   private pendingAu: NaluRecord[] = [];
+  /** Preserve a possible H.264 PPS until a subsequent SPS identifies the codec. */
+  private pendingH264Pps: Uint8Array[] = [];
+  private pendingH264PpsBytes = 0;
   private readonly framing: 'stream' | 'message';
   private readonly maxBufferBytes: number;
   private seq = 0;
@@ -119,6 +122,7 @@ export class NaluFramer {
     this.codecInternal = null;
     this.lastSps = null;
     this.pendingAu = [];
+    this.clearPendingH264Pps();
   }
 
   /**
@@ -130,6 +134,7 @@ export class NaluFramer {
     if (this.buf.length > this.maxBufferBytes) {
       this.buf = new Uint8Array(0);
       this.pendingAu = [];
+      this.clearPendingH264Pps();
       return [];
     }
     const scanned = scanAnnexBNalus(this.buf);
@@ -178,8 +183,19 @@ export class NaluFramer {
     if (n.payloadLen <= 0) return false;
     if (this.codecInternal === null) {
       const hint = nalCodecHint(n.rawHeader);
-      if (!hint) return false; // Discard unclassifiable NAL units until parameter sets identify the codec.
+      if (!hint) {
+        if ((n.rawHeader & 0x80) === 0 && (n.rawHeader & 0x1f) === 8 && (n.rawHeader & 0x60) !== 0) {
+          const payload = this.buf.slice(n.header, n.header + n.payloadLen);
+          this.pendingH264Pps.push(payload);
+          this.pendingH264PpsBytes += payload.length;
+          while (this.pendingH264PpsBytes > this.maxBufferBytes || this.pendingH264Pps.length > 256) {
+            this.pendingH264PpsBytes -= this.pendingH264Pps.shift()!.length;
+          }
+        }
+        return false;
+      }
       this.codecInternal = hint;
+      if (hint !== 'h264') this.clearPendingH264Pps();
     }
     const codec = this.codecInternal;
     const type = codec === 'h264' ? n.rawHeader & 0x1f : (n.rawHeader >> 1) & 0x3f;
@@ -200,7 +216,16 @@ export class NaluFramer {
       type,
       vcl,
     });
+    if (codec === 'h264' && type === 7 && this.pendingH264Pps.length) {
+      for (const payload of this.pendingH264Pps) this.pendingAu.push({ payload, type: 8, vcl: false });
+      this.clearPendingH264Pps();
+    }
     return closedAu;
+  }
+
+  private clearPendingH264Pps(): void {
+    this.pendingH264Pps = [];
+    this.pendingH264PpsBytes = 0;
   }
 
   private emitPending(ts?: FramerTimestamp): EncodedFrame | null {
