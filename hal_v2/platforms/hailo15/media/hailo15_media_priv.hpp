@@ -124,6 +124,11 @@ struct Hailo15MediaPriv
      *  the profile and snapshot here; enable = convert the snapshot back into the profile.
      *  Keyed by encoder stream_id, then overlay id. Cleared by osd clear / layout changes. */
     std::map<std::string, std::map<std::string, HalOsdOverlay>> osd_disabled_by_stream;
+    /** Successful OSD ops, per stream - a clear counts also when it found nothing blended.
+     *  The light path reads it before the vendor call that drops a stream's overlays and
+     *  compares it when it puts them back, so that a change the app made in between - a
+     *  clear while the reconfigure was in progress, for instance - is not overwritten. */
+    std::map<std::string, uint64_t> osd_change_seq;
     /** Guards osd_disabled_by_stream AND serializes OSD ops (profile fetch -> mutate ->
      *  set_override_parameters runs entirely under this lock). Never held together with
      *  `mutex` — the existing discipline forbids holding `mutex` across MediaLibrary

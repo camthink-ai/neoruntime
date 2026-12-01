@@ -7005,6 +7005,8 @@ struct DroppedOsd
 {
     std::map<std::string, config_stream_osd_t> overlays; /* per stream, as rescaled at the drop */
     std::map<std::string, uint64_t> packets_at_drop;     /* its encoded packets when dropped */
+    /* The app's OSD changes to it, counted from just before the vendor call that drops them */
+    std::map<std::string, uint64_t> osd_seq_before_drop;
 };
 
 /* A light-path change dropped the OSD of a stream (see apply_frontend_stream_override), the
@@ -7036,6 +7038,7 @@ static void restore_dropped_osd(Hailo15MediaPriv *priv, const DroppedOsd &droppe
     }
     const auto silent = wait_for_encoded_frames(priv, sids, dropped.packets_at_drop, kOsdSettleTimeout);
     std::vector<std::string> restored;
+    std::vector<std::string> app_changed; /* the app changed their OSD during the change */
     media_library_return apply = MEDIA_LIBRARY_SUCCESS;
     {
         /* OSD discipline: fetch -> mutate -> apply under osd_state_mu, never with mutex. */
@@ -7056,6 +7059,23 @@ static void restore_dropped_osd(Hailo15MediaPriv *priv, const DroppedOsd &droppe
             {
                 continue;
             }
+            const auto &ov = kv.second;
+            if (ov.image_overlays.empty() && ov.text_overlays.empty() &&
+                ov.datetime_overlays.empty())
+            {
+                continue; /* the stream had no overlays left by the time of the drop */
+            }
+            /* The app changed this stream's OSD through the OSD ops since the change
+             * began - a clear while the reconfigure was in progress, for instance. That
+             * request is the newer one: leave it. */
+            const auto seq_it = priv->osd_change_seq.find(kv.first);
+            const auto at_it = dropped.osd_seq_before_drop.find(kv.first);
+            if ((seq_it != priv->osd_change_seq.end() ? seq_it->second : 0) !=
+                (at_it != dropped.osd_seq_before_drop.end() ? at_it->second : 0))
+            {
+                app_changed.push_back(kv.first);
+                continue;
+            }
             auto it = prof.encoded_output_streams.find(kv.first);
             if (it == prof.encoded_output_streams.end())
             {
@@ -7074,6 +7094,13 @@ static void restore_dropped_osd(Hailo15MediaPriv *priv, const DroppedOsd &droppe
         if (changed)
         {
             apply = priv->media_lib->set_override_parameters(prof);
+            if (apply == MEDIA_LIBRARY_SUCCESS)
+            {
+                for (const auto &sid : restored)
+                {
+                    ++priv->osd_change_seq[sid];
+                }
+            }
         }
     }
     auto join = [](const std::vector<std::string> &ids) {
@@ -7107,6 +7134,12 @@ static void restore_dropped_osd(Hailo15MediaPriv *priv, const DroppedOsd &droppe
         HAL_LOG_WARNING("hailo15_media: OSD dropped for a light-path change is left off '%s' (%s): "
                         "no encoded frame since the drop",
                         join(silent).c_str(), why);
+    }
+    if (!app_changed.empty())
+    {
+        HAL_LOG_INFO("hailo15_media: OSD dropped for a light-path change is not restored for '%s' "
+                     "(%s): the app changed its OSD during the change",
+                     join(app_changed).c_str(), why);
     }
 }
 
@@ -7345,16 +7378,28 @@ static int try_light_reconfigure(HalMediaContext *hm, Hailo15MediaPriv *priv,
         const bool osd_expected =
             res.has_value() &&
             std::find(osd_streams.begin(), osd_streams.end(), sid) != osd_streams.end();
+        /* The app's OSD changes to the stream count from here, before the vendor call:
+         * whatever it does to them before a failed change is restored is the newer request
+         * (restore_dropped_osd). Read under the lock the OSD ops keep their count with. */
+        uint64_t osd_seq = 0;
+        if (osd_expected)
+        {
+            std::lock_guard<std::mutex> osd_lock(priv->osd_state_mu);
+            osd_seq = priv->osd_change_seq[sid];
+        }
         const int r = hailo15::video_ml::apply_frontend_stream_override(
             priv->media_lib, sid, res, fps, std::nullopt, std::nullopt, priv,
             /*keep_suspended=*/true,
             /*clear_osd_on_geometry_change=*/res.has_value(),
             osd_expected ? &dropped_now : nullptr);
-        if (r == HAL_OK && osd_expected)
+        /* Kept whatever the call returned: it hands them back before it applies the
+         * change, so a call that fails may have dropped them already. */
+        if (osd_expected)
         {
             std::lock_guard<std::recursive_mutex> lock(priv->mutex);
             dropped.overlays[sid] = dropped_now;
             dropped.packets_at_drop[sid] = priv->packets_out_by_stream[sid];
+            dropped.osd_seq_before_drop[sid] = osd_seq;
         }
         if (r != HAL_OK)
         {
