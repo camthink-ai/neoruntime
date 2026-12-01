@@ -6017,9 +6017,36 @@ static std::string hailo15_generate_pipeline_config_json(
             }
             auto &entry = *entry_ptr;
 
-            std::string codec_type = (std::string(sc.codec) == "h265" || std::string(sc.codec) == "HEVC")
-                                         ? "CODEC_TYPE_HEVC"
-                                         : "CODEC_TYPE_H264";
+            /* Codec: only a request that names one changes it. Every other
+             * field below keeps the stream's value when the request leaves it
+             * at 0; the codec used to be written unconditionally, with an
+             * empty request codec falling through as H.264. A partial request
+             * does reach this function: override_stream_params() turns an
+             * encoder reconfigure that leaves the codec empty ("no change" by
+             * the EncoderReconfigRequest convention - what the ONVIF service
+             * sends for a resolution-only update) into a reconfig for the
+             * full reinit. Measured on a bench unit 2026-11-30, H.265 stream:
+             * a resolution-only update rebuilt it as H.264 and reported
+             * success; a frame-rate-only one left a dead stream and the daemon
+             * exited. codec_type is the codec the stream ends up with; the
+             * gop_size rule below needs it. */
+            const bool codec_requested = sc.codec[0] != '\0';
+            std::string codec_type = codec_requested
+                                         ? ((std::string(sc.codec) == "h265" || std::string(sc.codec) == "HEVC")
+                                                ? std::string("CODEC_TYPE_HEVC")
+                                                : std::string("CODEC_TYPE_H264"))
+                                         : std::string();
+            /* Writes the requested codec, or reads the stream's current one. */
+            auto apply_codec = [&](json &output_stream) {
+                if (codec_requested)
+                {
+                    output_stream["codec"] = codec_type;
+                }
+                else if (output_stream.contains("codec") && output_stream["codec"].is_string())
+                {
+                    codec_type = output_stream["codec"].get<std::string>();
+                }
+            };
 
             if (entry.contains("encoding") && entry["encoding"].is_object())
             {
@@ -6029,9 +6056,9 @@ static std::string hailo15_generate_pipeline_config_json(
                     auto &he = enc["hailo_encoder"];
                     if (he.contains("config") && he["config"].contains("output_stream"))
                     {
-                        he["config"]["output_stream"]["codec"] = codec_type;
-                        HAL_LOG_INFO("hailo15_media: generate_config: set codec=%s for inline stream[%u]",
-                                     codec_type.c_str(), i);
+                        apply_codec(he["config"]["output_stream"]);
+                        HAL_LOG_INFO("hailo15_media: generate_config: %s codec=%s for inline stream[%u]",
+                                     codec_requested ? "set" : "kept", codec_type.c_str(), i);
                     }
                 }
             }
@@ -6093,7 +6120,7 @@ static std::string hailo15_generate_pipeline_config_json(
                             /* output_stream codec */
                             if (he.contains("config") && he["config"].contains("output_stream"))
                             {
-                                he["config"]["output_stream"]["codec"] = codec_type;
+                                apply_codec(he["config"]["output_stream"]);
                             }
                             /* rate_control: bitrate, intra_pic_rate (GOP) */
                             if (he.contains("rate_control"))
@@ -6149,8 +6176,9 @@ static std::string hailo15_generate_pipeline_config_json(
                         };
                         if (write_enc_file(enc_path))
                         {
-                            HAL_LOG_INFO("hailo15_media: generate_config: updated encoder file '%s' (framerate=%u, bitrate=%u, gop=%u, codec=%s)",
-                                         enc_path.c_str(), sc.encoder_framerate, sc.encoder_bitrate, sc.encoder_gop, codec_type.c_str());
+                            HAL_LOG_INFO("hailo15_media: generate_config: updated encoder file '%s' (framerate=%u, bitrate=%u, gop=%u, codec=%s%s)",
+                                         enc_path.c_str(), sc.encoder_framerate, sc.encoder_bitrate, sc.encoder_gop, codec_type.c_str(),
+                                         codec_requested ? "" : " (kept)");
                         }
                         else
                         {
@@ -6698,17 +6726,36 @@ static int reinit_media_library_on_stream_change(HalMediaContext *hm,
  * set_override_parameters() path: no codec change (proven fake-success on
  * medialib 1.13 — set_override does not apply an encoder codec flip), no
  * bitrate/GOP change (those go through apply_profile_override_and_refresh,
- * which is already in-place), and no stream was added or removed.
+ * which is already in-place), no frame-rate change (see below), and no
+ * stream was added or removed.
  *
- * Resolution and framerate changes ARE eligible: the vendor's
- * set_override_parameters() internally decides restart-vs-pause-vs-apply
- * (media_library.cpp three-level decision). For a resolution delta it takes
- * the restart level (stop_pipeline → apply → start_pipeline), which drains
- * all GStreamer dataflow threads before touching encoder/scaler state —
- * the safety property the old HAL light path lacked when it raced running
- * pad tasks. The vendor's restart (~1-2s) is still far cheaper than our
- * full destroy+recreate (~5-6s) because it does not reload HEFs or
- * reallocate buffer pools from scratch.
+ * Resolution changes ARE eligible: the vendor's set_override_parameters()
+ * internally decides restart-vs-pause-vs-apply (media_library.cpp
+ * three-level decision). For a resolution delta it takes the restart level
+ * (stop_pipeline → apply → start_pipeline), which drains all GStreamer
+ * dataflow threads before touching encoder/scaler state — the safety
+ * property the old HAL light path lacked when it raced running pad tasks.
+ * The vendor's restart (~1-2s) is still far cheaper than our full
+ * destroy+recreate (~5-6s) because it does not reload HEFs or reallocate
+ * buffer pools from scratch. Whether the vendor does restart for a given
+ * resolution delta is decided by the caller (ml_stream_restart_required).
+ *
+ * Frame-rate changes are NOT eligible. MediaLibrary::stream_restart_required()
+ * has no frame-rate clause, so the vendor applies a frame-rate delta in
+ * place: the pipeline keeps running and the encoders keep the frame rate
+ * they were configured with (medialib 1.13.0 logs "Output streams changes
+ * - Added: 0, Removed: 0, Modified: 0"). The profile is left inconsistent -
+ * frontend row at the new rate, encoder input_stream.framerate at the old
+ * one - and the daemon reports the encoder's value as the running frame
+ * rate. platform-api routes by that value, so the next frame-rate change
+ * on the stream is taken for "already at that rate" (settings panel: a
+ * silent no-op) or goes down the encoder-reconfigure path with an empty
+ * codec (full reinit; before the generate_config fix that rebuilt the
+ * H.265 stream as H.264 and the daemon exited). Measured on a bench unit
+ * 2026-11-30. override_stream_params() already sends frame-rate changes to
+ * the full reinit (its comment: buffer pools are sized per frame rate and
+ * an in-place change leaves multi_resize timestamp accumulators stale);
+ * this path now does the same.
  *
  * The reconfig request always carries the full encoder state, so this is a
  * prev-vs-new delta check, not a field-presence check. */
@@ -6717,6 +6764,19 @@ static bool reconfigure_is_light_eligible(const config_profile_t &prev_p,
 {
     auto prev_map = prev_p.to_encoder_config_map();
     auto new_map = new_p.to_encoder_config_map();
+
+    /* Frontend output frame rate per stream: any delta makes the change
+     * ineligible (see the comment above). */
+    for (const auto &pr : prev_p.application_settings.application_input_streams.resolutions)
+    {
+        for (const auto &nr : new_p.application_settings.application_input_streams.resolutions)
+        {
+            if (pr.stream_id == nr.stream_id && pr.framerate != nr.framerate)
+            {
+                return false; /* frame-rate delta — full reinit */
+            }
+        }
+    }
 
     auto rate_of = [](const encoder_config_t &cfg) -> std::pair<uint32_t, uint32_t> {
         return std::visit(
@@ -6730,6 +6790,10 @@ static bool reconfigure_is_light_eligible(const config_profile_t &prev_p,
                 return {0, 0};
             },
             cfg);
+    };
+    auto fps_of = [](const encoder_config_t &cfg) -> uint32_t {
+        const auto *c = std::get_if<hailo_encoder_config_t>(&cfg);
+        return c ? c->input_stream.framerate : 0U;
     };
 
     for (const auto &entry : new_map)
@@ -6747,9 +6811,13 @@ static bool reconfigure_is_light_eligible(const config_profile_t &prev_p,
         {
             return false; /* bitrate or gop changed — in-place path handles these */
         }
-        /* Resolution (input_stream width/height) and framerate deltas are
-         * ALLOWED: vendor set_override handles them with internal
-         * stop/start (Level 1) — safe against live dataflow. */
+        if (fps_of(pit->second) != fps_of(entry.second))
+        {
+            return false; /* encoder input frame-rate delta — full reinit */
+        }
+        /* Resolution (input_stream width/height) deltas are allowed here;
+         * whether the vendor restarts the pipeline for them is decided by
+         * the caller. */
     }
     for (const auto &entry : prev_map)
     {
@@ -6882,6 +6950,9 @@ static bool light_path_every_step_restarts(const config_profile_t &prev_p,
  * by FeedResumeGuard on every exit path. A 5s cooldown paces repeated
  * attempts. Dimension read-back verification catches silent failures.
  *
+ * Frame-rate deltas are not eligible - reconfigure_is_light_eligible()
+ * refuses them - and take the full reinit, as in override_stream_params().
+ *
  * Returns HAL_OK with attempted=false when ineligible (caller takes the heavy path),
  * HAL_OK with attempted=true on success, or non-OK with attempted=true on an apply
  * failure (caller falls back to the heavy reinit). On success stored_config_json is
@@ -6896,6 +6967,8 @@ static int try_light_reconfigure(HalMediaContext *hm, Hailo15MediaPriv *priv,
     attempted = false;
     if (!reconfigure_is_light_eligible(prev_p, p))
     {
+        HAL_LOG_INFO("hailo15_media: light path not eligible (codec, bitrate, GOP or frame-rate "
+                     "delta, or a stream was added or removed) — heavy path instead");
         return HAL_OK; /* codec/bitrate/gop changed — caller takes the heavy path */
     }
 
