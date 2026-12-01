@@ -6585,8 +6585,19 @@ static int reinit_media_library_on_stream_change(HalMediaContext *hm,
                          ml_pipeline_state_str(state), static_cast<int>(state));
         });
 
-    // Update stored config
-    priv->stored_config_json = new_config_json;
+    /* Store the config that was actually initialized. With encoder overrides
+     * applied (skip_encoder_overrides=false: stream add/remove, forced
+     * rebuilds) fixed_config is NOT new_config_json: the override pass
+     * rewrites encoder files and application_settings and repoints the
+     * profile at those copies. Storing the pre-override JSON left
+     * stored_config_json describing a pipeline that is not the one running.
+     * The next single-stream full reinit (override_stream_params, e.g. a codec
+     * change) then rebuilt the OTHER streams' frontend from stored_config_json
+     * but their encoders from the override-patched files; a stream whose
+     * runtime resolution differed from its override came up with mismatched
+     * geometry - auto_feed add_buffer() rejected every frame, FEED_STALL_ALARM.
+     * Same re-sync the init path does after its own override pass. */
+    priv->stored_config_json = fixed_config;
 
     // Get profile, rebuild contexts
     auto prof_exp = priv->media_lib->get_current_profile();
@@ -7821,9 +7832,12 @@ HalMediaOps HAL_MEDIA_OPS = {
  * just-added stream).  HAL layout stayed frozen while the daemon config
  * churned around it: the "zombie sub" and crossed-dims defects.  Re-sync
  * here so overrides describe exactly the target layout before patch_json
- * builds the new config.  Injected entries carry dims/framerate only; codec/
- * bitrate/gop stay absent so apply_encoder_overrides' >0/.empty() guards
- * keep the template encoder defaults.
+ * builds the new config.  Both the stream SET and each entry's VALUES are
+ * synced: an entry that is already present takes the target's dims/framerate
+ * and, for Hailo encoders, codec/bitrate/gop - only fields the entry already
+ * carries; absent fields stay absent, so apply_encoder_overrides' >0/.empty()
+ * guards keep skipping them.  A missing entry is injected with all of them.
+ * Syncing the set alone let a stale entry revert a stream changed at runtime.
  */
 static void sync_encoder_overrides_with_layout(Hailo15MediaPriv *priv, const config_profile_t &target)
 {
@@ -7860,24 +7874,17 @@ static void sync_encoder_overrides_with_layout(Hailo15MediaPriv *priv, const con
         ++it;
     }
 
-    /* Add entries for target streams missing from overrides, using the
-     * target's destination resolution so Pass 2 injects them with the
-     * requested geometry. */
-    for (const auto &sid : target_ids)
-    {
-        bool have = false;
-        for (const auto &e : ov)
-        {
-            if (e.value("stream_id", "") == sid)
-            {
-                have = true;
-                break;
-            }
-        }
-        if (have)
-        {
-            continue;
-        }
+    /* Per-stream values taken from the target (live) profile: destination
+     * geometry from the frontend row - config dims are landscape regardless of
+     * the rotation angle, medialib swaps internally - rate and codec from the
+     * encoder config. */
+    struct TargetParams {
+        uint32_t width = 0, height = 0, framerate = 0;
+        uint32_t bitrate = 0, gop = 0;
+        std::string codec;
+        bool hailo_encoder = false;
+    };
+    auto target_params = [&target](const std::string &sid) -> std::optional<TargetParams> {
         const output_resolution_t *res = nullptr;
         for (const auto &r : target.application_settings.application_input_streams.resolutions)
         {
@@ -7889,13 +7896,91 @@ static void sync_encoder_overrides_with_layout(Hailo15MediaPriv *priv, const con
         }
         if (!res || res->dimensions.destination_width == 0 || res->dimensions.destination_height == 0)
         {
+            return std::nullopt;
+        }
+        TargetParams tp;
+        tp.width = res->dimensions.destination_width;
+        tp.height = res->dimensions.destination_height;
+        tp.framerate = res->framerate;
+        const auto enc_it = target.encoded_output_streams.find(sid);
+        if (enc_it != target.encoded_output_streams.end())
+        {
+            std::visit([&tp](const auto &e) {
+                using T = std::decay_t<decltype(e)>;
+                if constexpr (std::is_same_v<T, hailo_encoder_config_t>)
+                {
+                    tp.bitrate = e.rate_control.bitrate.target_bitrate;
+                    tp.gop = e.rate_control.intra_pic_rate;
+                    tp.codec = (e.output_stream.codec == CODEC_TYPE_HEVC) ? "h265" : "h264";
+                    tp.hailo_encoder = true;
+                }
+            }, enc_it->second.encoding);
+        }
+        return tp;
+    };
+
+    /* Add entries for target streams missing from overrides, using the
+     * target's destination resolution so Pass 2 injects them with the
+     * requested geometry. */
+    for (const auto &sid : target_ids)
+    {
+        json *existing = nullptr;
+        for (auto &e : ov)
+        {
+            if (e.value("stream_id", "") == sid)
+            {
+                existing = &e;
+                break;
+            }
+        }
+        const auto tp = target_params(sid);
+        if (!tp)
+        {
+            continue;
+        }
+        if (existing)
+        {
+            /* Refresh an EXISTING entry to the target's values, not only its
+             * presence. The list is authored once at HAL init from the daemon
+             * config; a resolution/codec/bitrate/gop change made at runtime
+             * goes through reconfigure_pipeline / override_stream_params,
+             * neither of which touches it. apply_encoder_overrides() runs on
+             * EVERY layout reinit with these entries as the source of truth,
+             * so a stale entry silently reverted the stream to its boot-time
+             * geometry/rate/codec on the next stream add/remove or forced
+             * rebuild (measured on a bench unit 2026-11-27: main 1920x1080 ->
+             * 960x540 on RemoveStream of an unrelated stream). */
+            const bool before = changed;
+            auto refresh = [&](const char *key, auto value) {
+                if (existing->value(key, value) != value)
+                {
+                    (*existing)[key] = value;
+                    changed = true;
+                }
+            };
+            refresh("width", tp->width);
+            refresh("height", tp->height);
+            if (tp->framerate > 0) refresh("framerate", tp->framerate);
+            if (tp->hailo_encoder)
+            {
+                refresh("codec", tp->codec);
+                if (tp->bitrate > 0) refresh("bitrate", tp->bitrate);
+                if (tp->gop > 0) refresh("gop", tp->gop);
+            }
+            if (changed != before)
+            {
+                HAL_LOG_INFO("hailo15_media: encoder_override sync: refreshed entry '%s' to "
+                             "%ux%u@%u %s %ubps gop%u",
+                             sid.c_str(), tp->width, tp->height, tp->framerate,
+                             tp->hailo_encoder ? tp->codec.c_str() : "-", tp->bitrate, tp->gop);
+            }
             continue;
         }
         json entry;
         entry["stream_id"] = sid;
-        entry["width"] = res->dimensions.destination_width;
-        entry["height"] = res->dimensions.destination_height;
-        entry["framerate"] = res->framerate;
+        entry["width"] = tp->width;
+        entry["height"] = tp->height;
+        entry["framerate"] = tp->framerate;
         /* Carry the target's rate/codec too. A dims-only entry leaves the
          * stream's bitrate/gop unprotected on every later reinit that goes
          * through the inject path (the stored JSON may still lack the stream),
@@ -7925,8 +8010,7 @@ static void sync_encoder_overrides_with_layout(Hailo15MediaPriv *priv, const con
         }
         ov.push_back(entry);
         HAL_LOG_INFO("hailo15_media: encoder_override sync: added entry '%s' %ux%u@%u",
-                     sid.c_str(), res->dimensions.destination_width,
-                     res->dimensions.destination_height, res->framerate);
+                     sid.c_str(), tp->width, tp->height, tp->framerate);
         changed = true;
     }
 
