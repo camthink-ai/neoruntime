@@ -6750,6 +6750,101 @@ static bool reconfigure_is_light_eligible(const config_profile_t &prev_p,
     return true;
 }
 
+/* try_light_reconfigure() does not hand the vendor the target profile in one
+ * call: it loops over the reconfig entries in request order and gives
+ * set_override_parameters() one profile per stream (current profile + that
+ * stream's resolution/framerate). The vendor evaluates
+ * stream_restart_required() on each of those calls, against the profile as the
+ * PREVIOUS iterations left it - not against prev_p -> p as a whole. A request
+ * that changes two streams can therefore satisfy the whole-request
+ * vendor_restarts gate and still contain a step the vendor applies without a
+ * restart. {main 480, sub 720, third 720} -> {main 360, sub 720, third 540}
+ * removes 480, so the request restarts as a whole; applied per stream, the
+ * main step restarts, then the third step finds sub still at 720 and the
+ * vendor recreates the encoders in place on the running pipeline (medialib
+ * 1.13.0: "Recreating encoders due to profile change" with no "Restarting
+ * pipeline") - the state the whole-request gate exists to keep out.
+ *
+ * Replay the loop here, in the order it will run, and report the first step
+ * that changes a stream's frontend resolution/framerate without making the
+ * vendor restart the pipeline. Entries that leave their stream unchanged are
+ * no-ops for the vendor and pass.
+ *
+ * Returns true when every changing step restarts the pipeline. Returns false
+ * otherwise, with `unsafe_stream` set to the offending stream and
+ * `unsafe_step` to its request index. The predicate reads the frontend
+ * resolution rows only, so the replay mirrors exactly what
+ * apply_frontend_stream_override() writes there (destination geometry with its
+ * landscape guard, and framerate). */
+static bool light_path_every_step_restarts(const config_profile_t &prev_p,
+                                           const HalPipelineReconfig *reconfig,
+                                           std::string &unsafe_stream, uint32_t &unsafe_step)
+{
+    config_profile_t cur = prev_p;
+    for (uint32_t i = 0; i < reconfig->stream_count; i++)
+    {
+        const HalPipelineStreamConfig &sc = reconfig->streams[i];
+        const std::string sid(sc.stream_id);
+        /* Same values the light-path loop derives for this entry. */
+        const uint32_t w = (sc.encoder_width > 0U) ? sc.encoder_width : sc.input_width;
+        const uint32_t h = (sc.encoder_height > 0U) ? sc.encoder_height : sc.input_height;
+        const uint32_t f = (sc.encoder_framerate > 0U) ? sc.encoder_framerate : sc.input_framerate;
+        if (!(w > 0U && h > 0U) && !(f > 0U))
+        {
+            continue; /* the light path skips entries with neither res nor fps */
+        }
+
+        config_profile_t step = cur;
+        bool found = false;
+        bool changed = false;
+        for (auto &res : step.application_settings.application_input_streams.resolutions)
+        {
+            if (res.stream_id != sid)
+            {
+                continue;
+            }
+            found = true;
+            if (w > 0U && h > 0U)
+            {
+                uint32_t nw = w;
+                uint32_t nh = h;
+                if (nw < nh)
+                {
+                    std::swap(nw, nh); /* landscape guard, as apply_frontend_stream_override */
+                }
+                changed = changed || res.dimensions.destination_width != nw ||
+                          res.dimensions.destination_height != nh;
+                res.dimensions.destination_width = nw;
+                res.dimensions.destination_height = nh;
+            }
+            if (f > 0U)
+            {
+                changed = changed || res.framerate != f;
+                res.framerate = f;
+            }
+            break;
+        }
+        if (!found)
+        {
+            /* apply_frontend_stream_override() fails for an unknown stream and
+             * the light path falls back to the heavy path on its own. */
+            continue;
+        }
+        if (!changed)
+        {
+            continue; /* no-op for the vendor */
+        }
+        if (!ml_stream_restart_required(cur, step))
+        {
+            unsafe_stream = sid;
+            unsafe_step = i;
+            return false;
+        }
+        cur = step; /* the next iteration is evaluated against this state */
+    }
+    return true;
+}
+
 /* Apply a resolution/framerate reconfigure through the light in-place
  * set_override_parameters() path, bypassing the ~5-6s full MediaLibrary
  * destroy/recreate. Eligible for RUNNING pipelines — the vendor's internal
@@ -6759,11 +6854,18 @@ static bool reconfigure_is_light_eligible(const config_profile_t &prev_p,
  * set_override_parameters(), which mitigates the VCEnc -3 stride stall that
  * encoder_input_layout_changed() otherwise guards against with a full reinit.
  *
- * Eligibility is reconfigure_is_light_eligible(prev_p, p): resolution and
- * framerate deltas ARE eligible (the vendor's set_override_parameters handles
- * them with internal stop/start, ~1-2s vs ~5-6s for full reinit). Codec and
- * bitrate/GOP deltas are NOT eligible (codec is fake-success on medialib
- * 1.13; bitrate/GOP go through the existing in-place path).
+ * Eligibility is reconfigure_is_light_eligible(prev_p, p) AND
+ * ml_stream_restart_required(prev_p, p) AND light_path_every_step_restarts():
+ * resolution and framerate deltas ARE eligible only when the vendor's
+ * set_override_parameters handles them with its internal stop/start (~1-2s vs
+ * ~5-6s for full reinit). When the stream being changed leaves a resolution
+ * another stream still uses, that predicate stays false and the vendor would
+ * reconfigure the LIVE encoder instead - refused here, the caller takes the
+ * full reinit (2026-11-27 VCEnc -3 black screens). The entries are applied one
+ * vendor call at a time, so the restart predicate must hold for each of them
+ * and not only for prev_p -> p as a whole. Codec and bitrate/GOP deltas are
+ * NOT eligible (codec is fake-success on medialib 1.13; bitrate/GOP go through
+ * the existing in-place path).
  *
  * Safety: feeds are suspended for ALL streams before the loop and resumed
  * by FeedResumeGuard on every exit path. A 5s cooldown paces repeated
@@ -6784,6 +6886,30 @@ static int try_light_reconfigure(HalMediaContext *hm, Hailo15MediaPriv *priv,
     if (!reconfigure_is_light_eligible(prev_p, p))
     {
         return HAL_OK; /* codec/bitrate/gop changed — caller takes the heavy path */
+    }
+
+    /* Caller invariant, enforced here: the vendor only stop/starts the
+     * pipeline when MediaLibrary::stream_restart_required() fires. Without
+     * that restart this path is update_stride() on a running encoder - the
+     * VCEnc -3 garbage-stream failure. Never run it in that state. */
+    if (!ml_stream_restart_required(prev_p, p))
+    {
+        HAL_LOG_INFO("hailo15_media: light path refused: the vendor would not restart the "
+                     "pipeline for this change — heavy path instead");
+        return HAL_OK; /* not attempted; caller takes the heavy path */
+    }
+
+    /* Same invariant per entry: the loop below applies the entries one vendor
+     * call at a time, and the vendor decides restart-vs-apply on each call. A
+     * request can restart as a whole and still hold a step that would not. */
+    std::string restartless_stream;
+    uint32_t restartless_step = 0;
+    if (!light_path_every_step_restarts(prev_p, reconfig, restartless_stream, restartless_step))
+    {
+        HAL_LOG_INFO("hailo15_media: light path refused: entry %u (stream '%s') would be applied "
+                     "without a vendor restart — heavy path instead",
+                     restartless_step, restartless_stream.c_str());
+        return HAL_OK; /* not attempted; caller takes the heavy path */
     }
 
     /* Cooldown: the vendor's internal stop/start leaves dataflow threads
@@ -7085,13 +7211,40 @@ static int hailo15_media_reconfigure_pipeline(void *media_ctx, const HalPipeline
      * deltas it takes the restart level (stop_pipeline → apply → start),
      * draining all dataflow threads before touching state — the safety the
      * old HAL light path lacked. Running pipelines are therefore eligible.
+     *
+     * That restart happens ONLY when MediaLibrary::stream_restart_required()
+     * is true (mirrored by ml_stream_restart_required), and that predicate
+     * matches output resolutions by DIMENSIONS, not by stream id. When the
+     * stream being changed leaves a resolution another stream still uses
+     * (main 1280x720 -> anything else while sub stays 1280x720), every
+     * previous row still finds a dimension-equal row, the predicate stays
+     * false and the vendor keeps the pipeline RUNNING - medialib 1.13.0 logs
+     * "Recreating encoders due to profile change" with no "Restarting
+     * pipeline". The live HEVC instance then rejects the new geometry in
+     * update_stride() (VCEncSetPreProcessing "Invalid cropping values", error
+     * -3) AFTER set_override_parameters() already returned SUCCESS: the
+     * read-back verify passes, the stream emits constant-size garbage packets
+     * until the process restarts, and the next stop of that encoder
+     * double-frees inside VCEncRelease (SIGABRT). Measured on a bench unit
+     * 2026-11-27: all 8 such switches lost the stream, and 4 of the 6
+     * operations that followed crashed the daemon.
+     *
+     * So the light path additionally requires vendor_restarts: an encoder
+     * layout change with no vendor restart goes straight to the full reinit,
+     * which applies the geometry at encoder creation. It also requires
+     * every_step_restarts: the light path applies the entries one vendor call
+     * at a time and the vendor re-evaluates the predicate on each call, so a
+     * request can restart as a whole and still hold an entry it would apply
+     * in place (see light_path_every_step_restarts).
+     *
      * Only layout-level changes (stream add/remove) and full_reinit_required
      * conditions outside the light path's scope still go heavy. */
     const bool pipeline_running = priv->media_lib->get_pipeline_state() ==
         media_library_pipeline_state_t::PIPELINE_STATE_RUNNING;
     (void)pipeline_running; /* observed in the log below; gate no longer blocks on it */
+    const bool vendor_restarts = ml_stream_restart_required(prev_p, p);
     const bool full_reinit_required =
-        ml_stream_restart_required(prev_p, p) || encoder_input_layout_changed(prev_p, p);
+        vendor_restarts || encoder_input_layout_changed(prev_p, p);
     if (full_reinit_required)
     {
         /* Layout add/remove: the in-place profile `p` was derived from the live
@@ -7110,13 +7263,33 @@ static int hailo15_media_reconfigure_pipeline(void *media_ctx, const HalPipeline
             live_ids.insert(kv.first);
         }
         const bool same_stream_set = (requested_ids == live_ids);
+        /* Restart-less layout change = the live update_stride path; never
+         * light (see the vendor_restarts note above). The predicate is also
+         * evaluated per entry: the light path applies the entries one vendor
+         * call at a time, so the request restarting as a whole is not enough. */
+        std::string restartless_stream;
+        uint32_t restartless_step = 0;
+        const bool every_step_restarts =
+            light_path_every_step_restarts(prev_p, reconfig, restartless_stream, restartless_step);
+        const bool light_path_safe = same_stream_set && vendor_restarts && every_step_restarts;
         bool light_attempted = false;
         HAL_LOG_INFO("hailo15_media: reconfigure_pipeline: pipeline_running=%d, "
-                     "same_stream_set=%d — light-path eligible",
-                     pipeline_running ? 1 : 0, same_stream_set ? 1 : 0);
-        const int light_rc = (same_stream_set)
+                     "same_stream_set=%d, vendor_restarts=%d, every_step_restarts=%d — %s",
+                     pipeline_running ? 1 : 0, same_stream_set ? 1 : 0, vendor_restarts ? 1 : 0,
+                     every_step_restarts ? 1 : 0,
+                     !same_stream_set ? "encoder set change, heavy path"
+                                      : !vendor_restarts ? "encoder layout change without vendor restart, full reinit"
+                                                         : (!every_step_restarts ? "an entry would be applied without a vendor restart, full reinit"
+                                                                                 : "light-path eligible"));
+        if (same_stream_set && vendor_restarts && !every_step_restarts)
+        {
+            HAL_LOG_INFO("hailo15_media: reconfigure_pipeline: entry %u (stream '%s') would be "
+                         "applied without a vendor restart, full reinit",
+                         restartless_step, restartless_stream.c_str());
+        }
+        const int light_rc = light_path_safe
                                  ? try_light_reconfigure(hm, priv, prev_p, p, reconfig, light_attempted)
-                                 : HAL_OK; /* encoder set change — heavy path below */
+                                 : HAL_OK; /* not attempted — heavy path below */
         if (light_attempted && light_rc == HAL_OK)
         {
             HAL_LOG_INFO("hailo15_media: reconfigure_pipeline: light-path success (%u streams)", reconfig->stream_count);
