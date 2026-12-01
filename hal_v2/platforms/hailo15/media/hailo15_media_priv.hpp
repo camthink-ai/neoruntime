@@ -13,6 +13,7 @@
 
 #include "hailo15_feed_health.hpp"
 
+#include <atomic>
 #include <map>
 #include <condition_variable>
 #include <memory>
@@ -156,6 +157,15 @@ struct Hailo15MediaPriv
     std::condition_variable callback_lifecycle_cv;
     bool callbacks_quiescing{false};
     uint32_t frontend_callbacks_inflight{0};
+
+    /** Steady-clock ms until which the frontend bridge drops callbacks (0 = none). The light
+     *  path sets it after a geometry change under OSD and drains the callbacks in flight
+     *  before returning (see try_light_reconfigure), so the app's first steps after the call
+     *  run without callbacks arriving. Read lock-free by FrontendCallbackGuard; it expires by
+     *  itself, no thread is needed to clear it. */
+    std::atomic<int64_t> frontend_hold_until_ms{0};
+    /** Set with the hold: the first callback it drops is logged once. */
+    std::atomic<bool> frontend_hold_log_pending{false};
 
     /* Auto-feed failure streaks, updated lock-free from GStreamer streaming
      * threads. Entries are created once at frontend-connect time; afterwards

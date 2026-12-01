@@ -18,6 +18,14 @@
 namespace
 {
 
+/* Steady-clock ms; the frontend hold (Hailo15MediaPriv::frontend_hold_until_ms) is
+ * compared against it without a lock on every frontend callback. */
+int64_t steady_now_ms()
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 class FrontendCallbackGuard
 {
 public:
@@ -30,6 +38,13 @@ public:
         std::lock_guard<std::mutex> lock(p_->callback_lifecycle_mu);
         if (p_->callbacks_quiescing)
         {
+            return;
+        }
+        if (steady_now_ms() < p_->frontend_hold_until_ms.load(std::memory_order_relaxed))
+        {
+            /* Dropped exactly like one that arrives while quiescing: the sample is let
+             * go here and the app never sees it. */
+            held_ = true;
             return;
         }
         ++p_->frontend_callbacks_inflight;
@@ -54,9 +69,21 @@ public:
         return entered_;
     }
 
+    /* For a callback the hold dropped: logs the first one of a hold once. Called
+     * after the guard's lock is released. */
+    void note_drop() const
+    {
+        if (held_ && p_->frontend_hold_log_pending.exchange(false))
+        {
+            HAL_LOG_INFO("hailo15_media: frontend callback dropped by the hold that follows "
+                         "a light-path geometry change");
+        }
+    }
+
 private:
     Hailo15MediaPriv *p_;
     bool entered_{false};
+    bool held_{false};
 };
 
 } // namespace
@@ -266,6 +293,7 @@ int hailo15_connect_media_priv_frontend(Hailo15MediaPriv *p)
             FrontendCallbackGuard callback_guard(p);
             if (!callback_guard)
             {
+                callback_guard.note_drop();
                 return;
             }
             (void)buf->sync_start();

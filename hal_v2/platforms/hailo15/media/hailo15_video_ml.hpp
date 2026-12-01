@@ -131,6 +131,9 @@ inline void refresh_all_context_configs(Hailo15MediaPriv *priv, HalMediaContext 
  *                        the stream's OSD overlays are dropped from the profile that is
  *                        applied (the privacy mask is still rescaled). See the comment at the
  *                        call site of clear_encoder_osd() for why carrying them is unsafe.
+ * @param dropped_osd   When non-null, receives what was dropped, as rescaled right before
+ *                        the drop. The caller puts it back if the change fails and nothing
+ *                        else will (restore_dropped_osd()).
  */
 inline int apply_frontend_stream_override(const MediaLibraryPtr &ml, const std::string &stream_id,
                                           const std::optional<std::pair<uint32_t, uint32_t>> &resolution,
@@ -139,7 +142,8 @@ inline int apply_frontend_stream_override(const MediaLibraryPtr &ml, const std::
                                           const std::optional<uint32_t> &pool_max,
                                           Hailo15MediaPriv *priv_for_osd = nullptr,
                                           bool keep_suspended = false,
-                                          bool clear_osd_on_geometry_change = false)
+                                          bool clear_osd_on_geometry_change = false,
+                                          config_stream_osd_t *dropped_osd = nullptr)
 {
     auto prof_exp = ml->get_current_profile();
     if (!prof_exp)
@@ -230,6 +234,14 @@ inline int apply_frontend_stream_override(const MediaLibraryPtr &ml, const std::
          * reconfigure - is not applied while the old size is still negotiated. */
         if (clear_osd_on_geometry_change && (old_enc_w != new_w || old_enc_h != new_h))
         {
+            if (dropped_osd)
+            {
+                const auto eos_it = p.encoded_output_streams.find(stream_id);
+                if (eos_it != p.encoded_output_streams.end())
+                {
+                    *dropped_osd = eos_it->second.osd;
+                }
+            }
             clear_encoder_osd(p, &stream_id);
         }
         if (priv_for_osd)
