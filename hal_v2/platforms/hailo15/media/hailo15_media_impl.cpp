@@ -6942,21 +6942,30 @@ constexpr auto kOsdSettleTimeout = std::chrono::milliseconds(2500);
 constexpr auto kFrontendHoldAfterSettle = std::chrono::milliseconds(250);
 
 /* Drops frontend callbacks for `hold` from now on and waits, bounded, for the ones in
- * flight, so that none is running and none can start when the caller returns. */
-static void hold_frontend_callbacks(Hailo15MediaPriv *priv, std::chrono::milliseconds hold)
+ * flight. True when none is running, so that none can start either when the caller
+ * returns; false when one is still running - the hold stays, the caller must not return
+ * success then (see try_light_reconfigure). */
+/* How long the light path waits for the frontend callbacks in flight to finish. A callback
+ * that runs longer than this is stalled; the light path then fails instead of returning. */
+constexpr auto kFrontendDrainWait = std::chrono::milliseconds(200);
+
+static bool hold_frontend_callbacks(Hailo15MediaPriv *priv, std::chrono::milliseconds hold)
 {
     const auto until = std::chrono::steady_clock::now() + hold;
     priv->frontend_hold_until_ms.store(
         std::chrono::duration_cast<std::chrono::milliseconds>(until.time_since_epoch()).count());
     priv->frontend_hold_log_pending.store(true);
     std::unique_lock<std::mutex> lock(priv->callback_lifecycle_mu);
-    if (!priv->callback_lifecycle_cv.wait_for(
-            lock, std::chrono::milliseconds(200), [&] { return priv->frontend_callbacks_inflight == 0; }))
+    if (priv->callback_lifecycle_cv.wait_for(
+            lock, kFrontendDrainWait, [&] { return priv->frontend_callbacks_inflight == 0; }))
     {
-        HAL_LOG_WARNING("hailo15_media: light path: %u frontend callback(s) still in flight when "
-                        "returning (frontend hold %lldms)",
-                        priv->frontend_callbacks_inflight, static_cast<long long>(hold.count()));
+        return true;
     }
+    HAL_LOG_WARNING("hailo15_media: light path: %u frontend callback(s) still in flight %lldms into "
+                    "the frontend hold of %lldms",
+                    priv->frontend_callbacks_inflight, static_cast<long long>(kFrontendDrainWait.count()),
+                    static_cast<long long>(hold.count()));
+    return false;
 }
 
 /* Blocks, bounded, until every stream in `sids` delivered an encoded packet since `before`.
@@ -7464,8 +7473,15 @@ static int try_light_reconfigure(HalMediaContext *hm, Hailo15MediaPriv *priv,
                             static_cast<long long>(waited_ms), list.c_str());
         }
         /* Frames are flowing now, so the app's first steps after this returns would
-         * race them; see kFrontendHoldAfterSettle. */
-        hold_frontend_callbacks(priv, kFrontendHoldAfterSettle);
+         * race them; see kFrontendHoldAfterSettle. A callback that is still running
+         * after the drain means the quiet start cannot be given: fail here, the caller
+         * takes the full rebuild, which has its own drain. */
+        if (!hold_frontend_callbacks(priv, kFrontendHoldAfterSettle))
+        {
+            HAL_LOG_WARNING("hailo15_media: light path: failing after the geometry change so the "
+                            "caller takes the full reinit");
+            return HAL_ERR_TIMEOUT;
+        }
     }
 
     HAL_LOG_INFO("[TIMING] reconfigure: light-path=%lldms (skipped full reinit)",
