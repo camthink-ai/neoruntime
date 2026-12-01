@@ -75,6 +75,11 @@ struct Hailo15MediaPriv
 
     uint64_t frame_seq{0};
     uint64_t packet_seq{0};
+    /** Encoded packets delivered per encoder stream id by the encoder output dispatch in
+     *  connect_encoders(). Monotonic for the life of the MediaLibrary instance; the light path
+     *  samples it to tell when a stream has produced its first frame after a geometry change.
+     *  Guarded by `mutex`. */
+    std::map<std::string, uint64_t> packets_out_by_stream;
 
     /**
      * Leaf lock guarding hm->video_ctx_list / hm->codec_ctx_list (+counts and

@@ -1463,6 +1463,7 @@ int connect_encoders(Hailo15MediaPriv *p)
                     std::lock_guard<std::recursive_mutex> lock(p->mutex);
                     p->packet_seq++;
                     seq = p->packet_seq;
+                    ++p->packets_out_by_stream[eid];
                     const auto cb_it = p->codec_packet_subscribers.find(eid);
                     if (cb_it != p->codec_packet_subscribers.end())
                     {
@@ -6957,8 +6958,13 @@ static bool light_path_every_step_restarts(const config_profile_t &prev_p,
  * HAL_OK with attempted=true on success, or non-OK with attempted=true on an apply
  * failure (caller falls back to the heavy reinit). On success stored_config_json is
  * regenerated to stay authoritative, mirroring reinit_media_library_on_stream_change.
- * OSD/privacy-mask geometry is rescaled, but the OSD blender is not fully re-pushed
- * (only the privacy-mask blender is); a later full reinit refreshes OSD fonts/lines. */
+ *
+ * OSD: the privacy mask is rescaled with the stream, but the overlays of a stream whose
+ * geometry changes are dropped from the profile for the change (carrying them wedges the
+ * encoder on medialib 1.13 - see apply_frontend_stream_override). The feeds are then resumed
+ * and, for every such stream, this returns only after it produced a frame at the new size,
+ * so the app's OSD replay that follows the reconfigure lands on an encoder that has already
+ * negotiated the new geometry. */
 static int try_light_reconfigure(HalMediaContext *hm, Hailo15MediaPriv *priv,
                                  const config_profile_t &prev_p,
                                  const config_profile_t &p,
@@ -7054,17 +7060,64 @@ static int try_light_reconfigure(HalMediaContext *hm, Hailo15MediaPriv *priv,
     {
         Hailo15MediaPriv *priv_;
         const std::vector<std::string> *sids_;
+        bool armed_{true};
         FeedResumeGuard(Hailo15MediaPriv *p, const std::vector<std::string> *sids)
             : priv_(p), sids_(sids) {}
-        ~FeedResumeGuard()
+        /* Resume now instead of at scope exit (idempotent). */
+        void release()
         {
+            if (!armed_)
+            {
+                return;
+            }
+            armed_ = false;
             std::lock_guard<std::recursive_mutex> lock(priv_->mutex);
             for (const auto &sid : *sids_)
             {
                 priv_->encoder_feed_suspended[sid] = false;
             }
         }
+        ~FeedResumeGuard()
+        {
+            release();
+        }
     } feed_guard(priv, &suspended_by_this_call);
+
+    /* Streams that change geometry under an OSD. Their overlays are dropped for the
+     * change (apply_frontend_stream_override), and once the vendor calls are done the feeds
+     * are resumed and this function returns only after each of them produced a frame at the
+     * new size: until then the encoder still has the OLD frame size negotiated and resolves
+     * any OSD config applied to it against that (the wedge described there). The app replays
+     * its OSD right after the reconfigure, so the order is what keeps the replay safe. */
+    std::vector<std::string> osd_streams;
+    {
+        const auto old_map = prev_p.to_encoder_config_map();
+        for (uint32_t i = 0; i < reconfig->stream_count; i++)
+        {
+            const HalPipelineStreamConfig &sc = reconfig->streams[i];
+            const std::string sid(sc.stream_id);
+            const uint32_t w = (sc.encoder_width > 0U) ? sc.encoder_width : sc.input_width;
+            const uint32_t h = (sc.encoder_height > 0U) ? sc.encoder_height : sc.input_height;
+            const auto old_it = old_map.find(sid);
+            const auto eos_it = prev_p.encoded_output_streams.find(sid);
+            if (w == 0U || h == 0U || old_it == old_map.end() ||
+                eos_it == prev_p.encoded_output_streams.end())
+            {
+                continue;
+            }
+            const auto *old_enc = std::get_if<hailo_encoder_config_t>(&old_it->second);
+            if (!old_enc || (old_enc->input_stream.width == w && old_enc->input_stream.height == h))
+            {
+                continue;
+            }
+            const auto &osd = eos_it->second.osd;
+            if (!osd.text_overlays.empty() || !osd.datetime_overlays.empty() ||
+                !osd.image_overlays.empty())
+            {
+                osd_streams.push_back(sid);
+            }
+        }
+    }
 
     for (uint32_t i = 0; i < reconfig->stream_count; i++)
     {
@@ -7099,7 +7152,8 @@ static int try_light_reconfigure(HalMediaContext *hm, Hailo15MediaPriv *priv,
                      sid.c_str(), w, h, f);
         const int r = hailo15::video_ml::apply_frontend_stream_override(
             priv->media_lib, sid, res, fps, std::nullopt, std::nullopt, priv,
-            /*keep_suspended=*/true);
+            /*keep_suspended=*/true,
+            /*clear_osd_on_geometry_change=*/res.has_value());
         if (r != HAL_OK)
         {
             HAL_LOG_WARNING("hailo15_media: reconfigure_pipeline: light path stream '%s' failed (%d), falling back to full reinit",
@@ -7174,6 +7228,67 @@ static int try_light_reconfigure(HalMediaContext *hm, Hailo15MediaPriv *priv,
         if (!verified)
         {
             return HAL_ERROR; /* caller takes the full reinit below */
+        }
+    }
+
+    if (!osd_streams.empty())
+    {
+        /* Resume the feeds now and wait for the first frame of every stream that lost its
+         * overlays (see the comment at osd_streams). Bounded: a stream that stays silent is
+         * logged and left to the caller's own feed-stall handling. */
+        std::map<std::string, uint64_t> packets_before;
+        {
+            std::lock_guard<std::recursive_mutex> lock(priv->mutex);
+            for (const auto &sid : osd_streams)
+            {
+                packets_before[sid] = priv->packets_out_by_stream[sid];
+            }
+        }
+        feed_guard.release();
+        constexpr auto kOsdSettleTimeout = std::chrono::milliseconds(2500);
+        const auto settle_start = std::chrono::steady_clock::now();
+        std::vector<std::string> silent;
+        for (;;)
+        {
+            silent.clear();
+            {
+                std::lock_guard<std::recursive_mutex> lock(priv->mutex);
+                for (const auto &sid : osd_streams)
+                {
+                    if (priv->packets_out_by_stream[sid] == packets_before[sid])
+                    {
+                        silent.push_back(sid);
+                    }
+                }
+            }
+            if (silent.empty() || std::chrono::steady_clock::now() - settle_start >= kOsdSettleTimeout)
+            {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        const auto waited_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   std::chrono::steady_clock::now() - settle_start).count();
+        if (silent.empty())
+        {
+            HAL_LOG_INFO("hailo15_media: light path: OSD dropped for the geometry change of %zu stream(s); "
+                         "waited %lldms for their first frame at the new size",
+                         osd_streams.size(), static_cast<long long>(waited_ms));
+        }
+        else
+        {
+            std::string list;
+            for (const auto &sid : silent)
+            {
+                if (!list.empty())
+                {
+                    list += ",";
+                }
+                list += sid;
+            }
+            HAL_LOG_WARNING("hailo15_media: light path: no encoded frame within %lldms from '%s' after its "
+                            "geometry change; returning anyway (its OSD is re-applied unverified)",
+                            static_cast<long long>(waited_ms), list.c_str());
         }
     }
 
