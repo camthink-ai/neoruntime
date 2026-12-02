@@ -13,6 +13,7 @@
 
 #include "hailo15_feed_health.hpp"
 
+#include <atomic>
 #include <map>
 #include <condition_variable>
 #include <memory>
@@ -75,6 +76,11 @@ struct Hailo15MediaPriv
 
     uint64_t frame_seq{0};
     uint64_t packet_seq{0};
+    /** Encoded packets delivered per encoder stream id by the encoder output dispatch in
+     *  connect_encoders(). Monotonic for the life of the MediaLibrary instance; the light path
+     *  samples it to tell when a stream has produced its first frame after a geometry change.
+     *  Guarded by `mutex`. */
+    std::map<std::string, uint64_t> packets_out_by_stream;
 
     /**
      * Leaf lock guarding hm->video_ctx_list / hm->codec_ctx_list (+counts and
@@ -118,6 +124,11 @@ struct Hailo15MediaPriv
      *  the profile and snapshot here; enable = convert the snapshot back into the profile.
      *  Keyed by encoder stream_id, then overlay id. Cleared by osd clear / layout changes. */
     std::map<std::string, std::map<std::string, HalOsdOverlay>> osd_disabled_by_stream;
+    /** Successful OSD ops, per stream - a clear counts also when it found nothing blended.
+     *  The light path reads it before the vendor call that drops a stream's overlays and
+     *  compares it when it puts them back, so that a change the app made in between - a
+     *  clear while the reconfigure was in progress, for instance - is not overwritten. */
+    std::map<std::string, uint64_t> osd_change_seq;
     /** Guards osd_disabled_by_stream AND serializes OSD ops (profile fetch -> mutate ->
      *  set_override_parameters runs entirely under this lock). Never held together with
      *  `mutex` — the existing discipline forbids holding `mutex` across MediaLibrary
@@ -151,6 +162,15 @@ struct Hailo15MediaPriv
     std::condition_variable callback_lifecycle_cv;
     bool callbacks_quiescing{false};
     uint32_t frontend_callbacks_inflight{0};
+
+    /** Steady-clock ms until which the frontend bridge drops callbacks (0 = none). The light
+     *  path sets it after a geometry change under OSD and drains the callbacks in flight
+     *  before returning (see try_light_reconfigure), so the app's first steps after the call
+     *  run without callbacks arriving. Read lock-free by FrontendCallbackGuard; it expires by
+     *  itself, no thread is needed to clear it. */
+    std::atomic<int64_t> frontend_hold_until_ms{0};
+    /** Set with the hold: the first callback it drops is logged once. */
+    std::atomic<bool> frontend_hold_log_pending{false};
 
     /* Auto-feed failure streaks, updated lock-free from GStreamer streaming
      * threads. Entries are created once at frontend-connect time; afterwards

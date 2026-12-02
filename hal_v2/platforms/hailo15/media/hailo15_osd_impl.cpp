@@ -125,14 +125,17 @@ bool fetch_profile_locked(Hailo15MediaPriv *priv, config_profile_t *out)
     return true;
 }
 
-/** Apply a mutated profile. Caller holds osd_state_mu (never priv->mutex). */
-int apply_profile_locked(Hailo15MediaPriv *priv, config_profile_t &prof)
+/** Apply a mutated profile. Caller holds osd_state_mu (never priv->mutex). Counts the
+ *  change for the stream, so that a later restore of overlays the light path dropped can
+ *  tell its own drop from a change the app made since (restore_dropped_osd()). */
+int apply_profile_locked(Hailo15MediaPriv *priv, config_profile_t &prof, const std::string &stream_id)
 {
     media_library_return ret = priv->media_lib->set_override_parameters(prof);
     if (ret != MEDIA_LIBRARY_SUCCESS)
     {
         return hailo15_ml_err(ret);
     }
+    ++priv->osd_change_seq[stream_id];
     return HAL_OK;
 }
 
@@ -346,7 +349,7 @@ static int hailo15_osd_add_image(void *codec_ctx, const HalOsdImageOverlay *over
             return HAL_OK;
         }
         osd.image_overlays.push_back(hailo15::osd_ml::hal_to_ml_image(adjusted));
-        return apply_profile_locked(ctx.priv, prof);
+        return apply_profile_locked(ctx.priv, prof, ctx.stream_id);
     }
     catch (const std::exception &e)
     {
@@ -421,7 +424,7 @@ static int hailo15_osd_add_text(void *codec_ctx, const HalOsdTextOverlay *overla
             return HAL_OK;
         }
         osd.text_overlays.push_back(hailo15::osd_ml::hal_to_ml_text(adjusted));
-        return apply_profile_locked(ctx.priv, prof);
+        return apply_profile_locked(ctx.priv, prof, ctx.stream_id);
     }
     catch (const std::exception &e)
     {
@@ -496,7 +499,7 @@ static int hailo15_osd_add_datetime(void *codec_ctx, const HalOsdDateTimeOverlay
             return HAL_OK;
         }
         osd.datetime_overlays.push_back(hailo15::osd_ml::hal_to_ml_datetime(adjusted));
-        return apply_profile_locked(ctx.priv, prof);
+        return apply_profile_locked(ctx.priv, prof, ctx.stream_id);
     }
     catch (const std::exception &e)
     {
@@ -580,7 +583,7 @@ static int osd_set_by_type(void *codec_ctx, const HalOverlayT *overlay, ToMl to_
             try_replace_overlay(osd.text_overlays, id, ml) ||
             try_replace_overlay(osd.datetime_overlays, id, ml))
         {
-            return apply_profile_locked(ctx.priv, prof);
+            return apply_profile_locked(ctx.priv, prof, ctx.stream_id);
         }
 
         /* Not blended: update the shadow snapshot only (stays hidden). The snapshot
@@ -736,7 +739,7 @@ static int hailo15_osd_remove(void *codec_ctx, const char *overlay_id)
         {
             return HAL_ERR_NOT_FOUND;
         }
-        return apply_profile_locked(ctx.priv, prof);
+        return apply_profile_locked(ctx.priv, prof, ctx.stream_id);
     }
     catch (const std::exception &e)
     {
@@ -788,7 +791,7 @@ static int hailo15_osd_set_enabled(void *codec_ctx, const char *overlay_id, bool
             }
             erase_overlay_by_id(osd, id);
             shadow[id] = snap;
-            return apply_profile_locked(ctx.priv, prof);
+            return apply_profile_locked(ctx.priv, prof, ctx.stream_id);
         }
 
         /* Enable: shadowed -> restore into the matching vector. */
@@ -803,7 +806,7 @@ static int hailo15_osd_set_enabled(void *codec_ctx, const char *overlay_id, bool
             return HAL_ERR_NOT_SUPPORTED;
         }
         push_hal_overlay(osd, sh_it->second);
-        const int r = apply_profile_locked(ctx.priv, prof);
+        const int r = apply_profile_locked(ctx.priv, prof, ctx.stream_id);
         if (r == HAL_OK)
         {
             /* Drop the snapshot only after the profile took the change: on a
@@ -1017,9 +1020,13 @@ static int hailo15_osd_clear(void *codec_ctx)
 
         if (!had_overlays)
         {
+            /* Nothing blended, so nothing to apply. The request counts all the same: right
+             * after a light-path drop the stream is without overlays too, and
+             * restore_dropped_osd() must not put them back over this clear. */
+            ++ctx.priv->osd_change_seq[ctx.stream_id];
             return HAL_OK;
         }
-        return apply_profile_locked(ctx.priv, prof);
+        return apply_profile_locked(ctx.priv, prof, ctx.stream_id);
     }
     catch (const std::exception &e)
     {
