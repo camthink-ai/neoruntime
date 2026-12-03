@@ -24,11 +24,21 @@ interface MseSourceCallbacks {
 
 type MediaSourceConstructor = new () => MediaSource;
 
+export interface MseFragmentInfo {
+  init?: boolean;
+  keyframe?: boolean;
+}
+
+interface PendingFragment extends MseFragmentInfo {
+  data: Uint8Array;
+}
+
 export class MseSource {
   private mediaSource: MediaSource | null = null;
   private sourceBuffer: SourceBuffer | null = null;
   private mimeCodec = '';
-  private frameBuffer: Uint8Array[] = [];
+  private frameBuffer: PendingFragment[] = [];
+  private waitingForKeyframe = false;
   /** 1=Free to append, 0=Updating */
   private updateend = 1;
   private generation = 0;
@@ -78,6 +88,8 @@ export class MseSource {
       return false;
     }
     this.closeBuffer(); // New stream switching: clean old MS state anti-decoder streaming
+    this.frameBuffer = [];
+    this.waitingForKeyframe = false;
     this.mimeCodec = mimeCodec;
     this.generation += 1;
     const gen = this.generation;
@@ -202,16 +214,13 @@ export class MseSource {
     if (this.mediaSource?.readyState !== 'open' || this.video.error) return;
     if (this.frameBuffer.length === 0) return;
 
-    // Queue upper limit: 30% of the oldest ones will be lost if the limit is exceeded (anti-backend/unbounded growth of backlog during lag)
-    if (!this.playbackMode && this.frameBuffer.length > this.params.maxPendingFrames) {
-      const drop = Math.floor(this.params.maxPendingFrames * 0.3);
-      this.frameBuffer.splice(0, drop);
-    }
+    this.trimPendingFrames();
+    if (this.frameBuffer.length === 0) return;
 
-    const total = this.frameBuffer.reduce((s, b) => s + b.length, 0);
+    const total = this.frameBuffer.reduce((s, fragment) => s + fragment.data.length, 0);
     const merged = new Uint8Array(total);
     let off = 0;
-    for (const b of this.frameBuffer) {
+    for (const { data: b } of this.frameBuffer) {
       merged.set(b, off);
       off += b.length;
     }
@@ -303,15 +312,36 @@ export class MseSource {
     }, 1000);
   }
 
-  append(data: Uint8Array): void {
+  /** Keep complete decode chains; never leave deltas after dropping their reference. */
+  private trimPendingFrames(): void {
+    if (this.playbackMode || this.frameBuffer.length <= this.params.maxPendingFrames) return;
+    const init = this.frameBuffer.filter(fragment => fragment.init).slice(-1);
+    let keyIndex = -1;
+    for (let i = this.frameBuffer.length - 1; i >= 0; i--) {
+      if (this.frameBuffer[i].keyframe) { keyIndex = i; break; }
+    }
+    const media = keyIndex >= 0 ? this.frameBuffer.slice(keyIndex).filter(fragment => !fragment.init) : [];
+    if (media.length > 0 && init.length + media.length <= this.params.maxPendingFrames) {
+      this.frameBuffer = [...init, ...media];
+      return;
+    }
+    // Even the newest GOP is too long, or no queued random-access point
+    // exists. Keep the init segment and wait for a fresh IDR instead of
+    // growing without bound or appending a broken chain of delta frames.
+    this.frameBuffer = init;
+    this.waitingForKeyframe = true;
+  }
+
+  append(data: Uint8Array, info: MseFragmentInfo = {}): void {
     // Playback mode: Data must also be continuously poured into the background (full buffering for seek); background discarding is done only during live broadcast.
     if (!this.playbackMode && (this.suspended || document.hidden) && this.mediaSource) return;
     this.lastInputAt = Date.now();
-    if (!this.playbackMode && this.frameBuffer.length > this.params.maxPendingFrames) {
-      const drop = Math.floor(this.params.maxPendingFrames * 0.3);
-      this.frameBuffer.splice(0, drop);
+    if (!this.playbackMode && this.waitingForKeyframe && !info.init) {
+      if (!info.keyframe) return;
+      this.waitingForKeyframe = false;
     }
-    this.frameBuffer.push(data);
+    this.frameBuffer.push({ data, ...info });
+    this.trimPendingFrames();
     this.flushQueue();
   }
 
@@ -437,6 +467,7 @@ export class MseSource {
   reset(): void {
     this.closeBuffer();
     this.frameBuffer = [];
+    this.waitingForKeyframe = false;
     this.updateend = 1;
   }
 

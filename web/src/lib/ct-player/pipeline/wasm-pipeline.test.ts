@@ -6,17 +6,21 @@ import type { KernelEvent } from '../wasm/kernel-client';
 
 function setup() {
   const onFatal = vi.fn();
-  const pipeline = new WasmPipeline({ onFatal, onReady: vi.fn() } as unknown as PipelineContext);
+  const onReady = vi.fn();
+  const notifyFramePresented = vi.fn();
+  const pipeline = new WasmPipeline({ onFatal, onReady, render: { notifyFramePresented } } as unknown as PipelineContext);
   const internals = pipeline as unknown as {
     kernel: { inFlight: number; decode: ReturnType<typeof vi.fn>; recycle: ReturnType<typeof vi.fn> };
     renderer: { draw: ReturnType<typeof vi.fn> };
+    canvas: HTMLCanvasElement;
     waiting: { frame: { seq: number; pts90k?: number; data: Uint8Array }; at: number }[];
     dispatch: () => void;
     onKernelEvent: (event: KernelEvent) => void;
   };
   internals.kernel = { inFlight: 0, decode: vi.fn(), recycle: vi.fn() };
   internals.renderer = { draw: vi.fn() };
-  return { pipeline, internals, onFatal };
+  internals.canvas = document.createElement('canvas');
+  return { pipeline, internals, onFatal, onReady, notifyFramePresented };
 }
 
 function decoded(seq: number, pts90k?: number): KernelEvent {
@@ -24,6 +28,17 @@ function decoded(seq: number, pts90k?: number): KernelEvent {
 }
 
 describe('WASM decoding recovery', () => {
+  it('signals presentation after drawing and does not signal suspended output', () => {
+    const { pipeline, internals, onReady, notifyFramePresented } = setup();
+    internals.onKernelEvent(decoded(0, 0));
+    expect(notifyFramePresented).toHaveBeenCalledExactlyOnceWith(internals.canvas);
+    expect(internals.renderer.draw.mock.invocationCallOrder[0]).toBeLessThan(notifyFramePresented.mock.invocationCallOrder[0]);
+    expect(onReady).toHaveBeenCalledOnce();
+    pipeline.suspend();
+    internals.onKernelEvent(decoded(1, 100));
+    expect(notifyFramePresented).toHaveBeenCalledOnce();
+  });
+
   it('escalates consecutive errors after successful output only once', () => {
     const { pipeline, internals, onFatal } = setup();
     internals.onKernelEvent(decoded(0, 0));

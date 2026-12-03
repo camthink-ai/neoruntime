@@ -484,6 +484,7 @@ export class WebCodecsPipeline implements Pipeline {
     }
     this.statsData.videoSize = { width: frame.displayWidth, height: frame.displayHeight };
     this.drawTiming.record(performance.now());
+    this.ctx.render.notifyFramePresented(this.canvas);
     frame.close();
 
     this.statsData.framesOut += 1;

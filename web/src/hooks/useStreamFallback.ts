@@ -50,29 +50,34 @@ export function useStreamFallback({
   streams,
   activeStream,
 }: UseStreamFallbackArgs): UseStreamFallbackResult {
-  // Reactive fallback set when the player fires codec_mismatch at runtime
-  // (real SPS-derived codec unsupported even after the engine's internal
-  // fallback chain, including WASM software decoding).
-  const [reactiveFallbackId, setReactiveFallbackId] = useState<string | null>(
-    null
-  );
-  const [reactiveNoH264, setReactiveNoH264] = useState(false);
+  // A terminal failure belongs to the exact stream/codec that CT tried.
+  const [failure, setFailure] = useState<{
+    streamId: string;
+    codec: string | undefined;
+    fallbackId: string | null;
+  } | null>(null);
+
+  const selectedCodec = streams.find(s => s.stream_id === activeStream)?.codec;
 
   // activeStream stays as the user's selection; effectiveStreamId is what we
   // actually feed to the player.
   const { effectiveStreamId, effectiveStreamInfo, codecNotice } = useMemo(() => {
     const selected = streams.find(s => s.stream_id === activeStream);
 
-    // Reactive override (codec_mismatch fired at runtime) takes precedence.
-    if (reactiveFallbackId) {
-      const fb = streams.find(s => s.stream_id === reactiveFallbackId);
+    // Ignore the old codec failure in the first render after a stream/codec
+    // change, before the reset effect runs, to avoid briefly reconnecting the
+    // previous fallback during an encoder rebuild.
+    const currentFailure = failure?.streamId === activeStream
+      && failure.codec === selectedCodec;
+    if (currentFailure && failure.fallbackId) {
+      const fb = streams.find(s => s.stream_id === failure.fallbackId);
       return {
-        effectiveStreamId: reactiveFallbackId,
+        effectiveStreamId: failure.fallbackId,
         effectiveStreamInfo: fb,
         codecNotice: 'hevc_unsupported_fallback' as CodecNotice,
       };
     }
-    if (reactiveNoH264) {
+    if (currentFailure) {
       return {
         effectiveStreamId: activeStream,
         effectiveStreamInfo: selected,
@@ -85,13 +90,13 @@ export function useStreamFallback({
       effectiveStreamInfo: selected,
       codecNotice: null,
     };
-  }, [activeStream, streams, reactiveFallbackId, reactiveNoH264]);
+  }, [activeStream, streams, selectedCodec, failure]);
 
-  // Reset reactive fallback when the user switches streams.
+  // A codec reconfiguration should retry the selected stream, just like a
+  // stream switch, instead of leaving the old codec failure latched forever.
   useEffect(() => {
-    setReactiveFallbackId(null);
-    setReactiveNoH264(false);
-  }, [activeStream]);
+    setFailure(null);
+  }, [activeStream, selectedCodec]);
 
   // Reactive safety net: if the engine exhausts its fallback chain and fires
   // codec_mismatch, fall back to an H.264 stream.
@@ -100,15 +105,15 @@ export function useStreamFallback({
       const { detail } = e as CustomEvent<{ type?: string }>;
       if (detail?.type !== 'codec_mismatch') return;
       const fb = findH264Fallback(streams, activeStream);
-      if (fb) {
-        setReactiveFallbackId(fb.stream_id);
-      } else {
-        setReactiveNoH264(true);
-      }
+      setFailure({
+        streamId: activeStream,
+        codec: selectedCodec,
+        fallbackId: fb?.stream_id ?? null,
+      });
     };
     window.addEventListener('wv_error', onWvError);
     return () => window.removeEventListener('wv_error', onWvError);
-  }, [streams, activeStream]);
+  }, [streams, activeStream, selectedCodec]);
 
   return { effectiveStreamId, effectiveStreamInfo, codecNotice };
 }

@@ -21,6 +21,7 @@ export default function Monitoring() {
     'main'
   );
   const [isEncoderConfiguring, setIsEncoderConfiguring] = useState(false);
+  const [isEncoderRestarting, setIsEncoderRestarting] = useState(false);
 
   const { data: mediaStatus } = useMediaStatus();
 
@@ -67,20 +68,19 @@ export default function Monitoring() {
     return `${baseUrl}/api/v1/h264/${streamId}?token=${encodeURIComponent(token)}`;
   }, []);
 
-  // Incrementing the generation guarantees a different URL and a full Player
-  // remount after every successful enable/disable operation.
+  // A different URL reconnects after every successful enable/disable operation
+  // while keeping Player mounted for its frozen-frame overlay.
   const [playerKey, setPlayerKey] = useState(0);
-  const currentStreamUrl = effectiveEnabled
+  // Keep the same Player mounted so its frozen frame survives a pipeline
+  // rebuild. Reconnect only once the final encoder status has been refreshed.
+  const currentStreamUrl = effectiveEnabled && !isEncoderRestarting
     ? `${buildStreamUrl(effectiveStreamId)}&reconnect=${playerKey}`
     : '';
 
-  const handleStreamToggleSuccess = useCallback(
-    (streamId: string) => {
-      if (streamId !== effectiveStreamId) return;
-      setPlayerKey(key => key + 1);
-    },
-    [effectiveStreamId]
-  );
+  const handleStreamToggleSuccess = useCallback((_streamId: string) => {
+    // Changing any stream rebuilds all encoders, including the selected one.
+    setPlayerKey(key => key + 1);
+  }, []);
 
   return (
     <div className="flex h-full w-full flex-col overflow-hidden bg-background md:flex-row">
@@ -91,7 +91,6 @@ export default function Monitoring() {
         )}
         <div className="relative aspect-video w-full max-w-full overflow-hidden rounded-xl bg-black my-2 md:max-w-none md:rounded-2xl">
           <Player
-            key={`${effectiveStreamId}:${playerKey}`}
             videoUrl={currentStreamUrl}
             videoRendererInstance={playerRef}
             streamWidth={activeStreamInfo?.width}
@@ -99,6 +98,7 @@ export default function Monitoring() {
             objectFit="adaptive"
             audioOverlay
             configuring={isEncoderConfiguring}
+            streamRestarting={isEncoderRestarting}
             onSoftwareHevcChange={softwareNotice.onChange}
           />
         </div>
@@ -120,6 +120,7 @@ export default function Monitoring() {
             onStreamChange={handleStreamChange}
             onStreamToggleSuccess={handleStreamToggleSuccess}
             onEncoderConfiguringChange={setIsEncoderConfiguring}
+            onEncoderRestartingChange={setIsEncoderRestarting}
           />
         </div>
       </div>

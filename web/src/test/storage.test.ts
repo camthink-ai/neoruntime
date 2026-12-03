@@ -8,11 +8,15 @@ describe('Storage Utils', () => {
   let mockClear: ReturnType<typeof vi.fn>;
 
   beforeEach(() => {
-    // Create new mock functions
-    mockGetItem = vi.fn();
-    mockSetItem = vi.fn();
-    mockRemoveItem = vi.fn();
-    mockClear = vi.fn();
+    const values = new Map<string, string>();
+    mockGetItem = vi.fn((key: string) => values.get(key) ?? null);
+    mockSetItem = vi.fn((key: string, value: string) => {
+      values.set(key, String(value));
+    });
+    mockRemoveItem = vi.fn((key: string) => {
+      values.delete(key);
+    });
+    mockClear = vi.fn(() => values.clear());
 
     // Use vi.stubGlobal instead of Object.defineProperty, safer
     vi.stubGlobal('localStorage', {
@@ -59,13 +63,17 @@ describe('Storage Utils', () => {
       expect(result).toBeNull();
     });
 
-    it('should return null when JSON parsing fails', () => {
-      const invalidJson = 'invalid-json';
-      mockGetItem.mockReturnValue(invalidJson);
+    it.each(['dark', 'en', 'invalid-json'])(
+      'should preserve the raw localStorage string %s',
+      value => {
+        // store.js accepts values written without JSON serialization, as
+        // next-themes does for the shared theme key.
+        window.localStorage.setItem('test-key', value);
 
-      const result = getItem('test-key');
-      expect(result).toBeNull();
-    });
+        expect(getItem('test-key')).toBe(value);
+        expect(mockGetItem).toHaveBeenCalledWith('test-key');
+      }
+    );
 
     it('should return null when localStorage is unavailable', () => {
       // Mock localStorage unavailable
@@ -215,12 +223,14 @@ describe('Storage Utils', () => {
       expect(result).toBe(false);
     });
 
-    it('should return false when JSON parsing fails', () => {
-      // Mock getItem returning invalid JSON
-      mockGetItem.mockReturnValue('invalid-json');
+    it('should report a raw string as present until the key is removed', () => {
+      window.localStorage.setItem('test-key', 'dark');
 
-      const result = hasItem('test-key');
-      expect(result).toBe(false);
+      expect(hasItem('test-key')).toBe(true);
+
+      removeItem('test-key');
+
+      expect(hasItem('test-key')).toBe(false);
     });
 
     it('should return false when localStorage is unavailable', () => {
@@ -249,13 +259,24 @@ describe('Storage Utils', () => {
       expect(result).toBe('test-value');
     });
 
-    it('should handle null and undefined values', () => {
+    it('should store a null value as JSON null', () => {
       setItem('null-key', null);
       expect(mockSetItem).toHaveBeenCalledWith('null-key', 'null');
+      expect(getItem('null-key')).toBeNull();
+    });
 
-      setItem('undefined-key', undefined as any);
-      // JSON.stringify(undefined) -> undefined
-      expect(mockSetItem).toHaveBeenCalledWith('undefined-key', undefined);
+    it('should remove an existing value when set to undefined', () => {
+      setItem('undefined-key', 'previous-value');
+      expect(getItem('undefined-key')).toBe('previous-value');
+      expect(hasItem('undefined-key')).toBe(true);
+      mockSetItem.mockClear();
+
+      setItem('undefined-key', undefined);
+
+      expect(mockRemoveItem).toHaveBeenCalledWith('undefined-key');
+      expect(mockSetItem).not.toHaveBeenCalled();
+      expect(getItem('undefined-key')).toBeNull();
+      expect(hasItem('undefined-key')).toBe(false);
     });
 
     it('should handle special character keys', () => {

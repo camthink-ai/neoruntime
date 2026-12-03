@@ -73,13 +73,14 @@ export class RenderTargetManager {
       this.objectFit +
       ';';
     const canvas = document.createElement('canvas');
+    canvas.setAttribute('data-player-canvas', '');
+    canvas.dataset.playerFrameReady = 'false';
     canvas.style.cssText =
       'position:absolute;inset:0;width:100%;height:100%;display:none;background:#000;';
     if (this.externalVideo) {
       canvas.width = 0;
       canvas.height = 0;
       canvas.className = video.className;
-      canvas.setAttribute('data-player-canvas', '');
       this.classObserver = new MutationObserver(() => { if (this.canvas) this.canvas.className = video.className; });
       this.classObserver.observe(video, { attributes: true, attributeFilter: ['class'] });
     } else this.container.prepend(video);
@@ -107,9 +108,10 @@ export class RenderTargetManager {
     this.ensureElements();
     if (context && this.canvas && this.canvasContext && this.canvasContext !== context) {
       const replacement = document.createElement('canvas');
+      replacement.dataset.playerFrameReady = 'false';
       replacement.style.cssText = this.canvas.style.cssText;
       replacement.className = this.canvas.className;
-      if (this.externalVideo) replacement.setAttribute('data-player-canvas', '');
+      replacement.setAttribute('data-player-canvas', '');
       this.canvas.replaceWith(replacement);
       this.ownedElements = this.ownedElements.map((element) => element === this.canvas ? replacement : element);
       this.canvas = replacement;
@@ -121,6 +123,7 @@ export class RenderTargetManager {
   /** Switch the display surface (called when the pipeline is initialized). */
   useSurface(kind: SurfaceKind | null): void {
     this.ensureElements();
+    if (this.canvas) this.canvas.dataset.playerFrameReady = 'false';
     if (kind === this.activeSurface) return;
     this.activeSurface = kind;
     if (this.video) this.video.style.display = kind === 'video' ? '' : 'none';
@@ -131,6 +134,15 @@ export class RenderTargetManager {
   /** Picture rectangle within the canvas (device pixels); null fills the canvas. */
   setContentRect(rect: ContentRect | null): void {
     this.contentRect = rect;
+  }
+
+  /** Notify only this player's host after its current canvas has been drawn. */
+  notifyFramePresented(canvas: HTMLCanvasElement): void {
+    if (this.canvas !== canvas || this.activeSurface !== 'canvas' || canvas.width <= 0 || canvas.height <= 0) return;
+    canvas.dataset.playerFrameReady = 'true';
+    this.video?.dispatchEvent(new CustomEvent('aipc:video-frame-presented', {
+      detail: { canvas },
+    }));
   }
 
   /** Screenshot (temporary canvas frame capture on the video surface; toBlob after the canvas surface is cropped according to the content rectangle). */

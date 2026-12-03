@@ -373,13 +373,32 @@ public:
 
     /**
      * @brief Update ISP settings using HAL v2 ISP ops
+     *
+     * @param force_apply bypass the same-value dedup: replay callers (boot,
+     *        profile switch, pipeline rebuild) re-push a persisted snapshot
+     *        onto hardware the rebuild just reset to profile defaults, so
+     *        cache equality there says nothing about the hardware state.
      */
-    bool update_isp_settings(const aipc::camera::ISPUpdateRequest& request);
+    bool update_isp_settings(const aipc::camera::ISPUpdateRequest& request,
+                             bool force_apply = false);
 
     /**
      * @brief Get current ISP configuration
      */
     bool get_isp_config(aipc::camera::ISPConfigResponse& response);
+
+    // Auto iris (AF0832 aperture) control surface for the gRPC layer.
+    struct AutoIrisPublicState {
+        bool enabled = false;
+        std::string state;
+        std::string reason;
+        uint32_t exposure_time_us = 0;
+        uint32_t gain = 0;
+        uint16_t iris_target = 0;
+        uint16_t iris_adc = 0;
+    };
+    bool get_auto_iris_status(AutoIrisPublicState* out);
+    bool set_auto_iris_enabled(bool enabled, std::string* error);
 
     /**
      * @brief Get current transform configuration (rotation, flip, dewarp, grayscale)
@@ -576,9 +595,11 @@ public:
     // a replayed request fires every branch of update_isp_settings.
     void build_isp_request_from_cache(aipc::camera::ISPUpdateRequest* req) const;
     // persist_isp_config: no-arg (reads cached_isp_state_), atomic tmp+rename,
-    // best-effort. Guarded at the call site with #ifdef HAS_GRPC (update_isp_settings
-    // is compiled unconditionally but the helper lives under HAS_GRPC).
-    void persist_isp_config();
+    // best-effort for the RPC result but reports success: on failure the caller
+    // sets isp_persist_dirty_ so no-op updates retry the stale mirror. Guarded
+    // at the call site with #ifdef HAS_GRPC (update_isp_settings is compiled
+    // unconditionally but the helper lives under HAS_GRPC).
+    bool persist_isp_config();
     // load_isp_config: read the snapshot at startup; returns false on missing
     // (INFO) or unparseable (WARNING + Clear) — never aborts init.
     bool load_isp_config(aipc::camera::ISPUpdateRequest* req);
@@ -716,6 +737,18 @@ private:
     // stuck in "deactivating" until TimeoutStopSec/SIGKILL.
     std::atomic<bool> stop_requested_{false};
     std::atomic<bool> override_in_progress_{false};
+    // Main-loop-only liveness/recovery latch. A persistent encoded-frame gap
+    // emits one detailed pipeline snapshot. If raw frames stopped as well, the
+    // next poll performs a rate-limited supervisor restart because a failed
+    // MediaLibrary denoise task cannot be restarted in place. Normal frame flow
+    // clears the latch and reports the outage duration.
+    bool pipeline_stall_snapshot_latched_ = false;
+    bool pipeline_stall_recovery_decided_ = false;
+    std::chrono::steady_clock::time_point pipeline_stall_started_at_{};
+    // Feed-stall escalation pacing: earliest time a supervisor restart may
+    // be triggered again (one per window — a persistent caps/layout fault
+    // would otherwise flap restarts). Main-loop-only, no lock needed.
+    std::chrono::steady_clock::time_point next_feed_stall_escalation_allowed_{};
     // Effective encoder feed mode for FROM_MEDIA:
     // true  -> MediaLibrary auto-feed frontend->encoder
     // false -> manual feed via FrameRouter encoder subscriber
@@ -770,6 +803,10 @@ private:
     // e.g. "sink0" → "main", "sink1" → "sub"
     std::unordered_map<std::string, std::string> video_name_map_;
     std::unordered_map<std::string, std::string> encoder_name_map_;
+    // Guards encoder_name_map_: keyframe callbacks (publisher/RTSP threads,
+    // no op_mu_) snapshot the map under this lock; mutators take it inside
+    // their op_mu_ scope so a concurrent rehash cannot race them.
+    std::mutex enc_name_mu_;
     bool has_media_pipeline() const {
         return media_ctx_ != nullptr;
     }
@@ -820,6 +857,72 @@ private:
     mutable std::mutex ir_preset_mu_;
     std::vector<IrPresetEntry> ir_presets_cache_;
     bool ir_presets_loaded_ = false;
+
+    // ── Auto iris (AF0832 physical aperture) ─────────────────────────────
+    // Closes the iris in bright light (AE exposure below the sunny threshold)
+    // so the AE stops running at the shortest exposures; reopens to the
+    // default maximum (target 0) when light drops, when disabled, or in modes
+    // where the AE statistic is meaningless (infrared, manual exposure).
+    // Mirrors the light-monitor pattern: daemon thread + hysteresis policy +
+    // persisted toggle at /data/aipc/etc/auto_iris.json.
+    struct AutoIrisConfig {
+        uint32_t sample_interval_ms = 500;
+        uint32_t sunny_exposure_us  = 2000;  // et below → close the iris
+        uint32_t dark_exposure_us   = 10000; // et above → reopen
+        uint32_t sunny_confirm      = 5;     // consecutive samples (×interval) to close
+        uint32_t dark_confirm       = 20;    // … to reopen (asymmetric: prevents flapping)
+        uint16_t sunny_target       = 600;   // closed-loop target when sunny [0..1023]
+    };
+    struct AutoIrisState {
+        bool enabled = false;             // user toggle (persisted)
+        std::string state = "inactive";   // machine state for the UI
+        std::string reason;               // human-readable detail
+        uint32_t exposure_time_us = 0;    // last live AE sample (hardware)
+        uint32_t gain = 0;                // last live AE gain (UI units)
+        uint16_t iris_target = 0;         // last commanded target
+        uint16_t iris_adc = 0;            // last Hall ADC readback
+        bool closed = false;              // current aperture regime
+        uint32_t below_count = 0;         // consecutive samples below sunny threshold
+        uint32_t above_count = 0;         // consecutive samples above dark threshold
+        bool paused_latched = false;      // a hard pause already reopened the iris
+    };
+    AutoIrisConfig auto_iris_cfg_;
+    mutable std::mutex auto_iris_mu_;
+    AutoIrisState auto_iris_;
+    // Serializes the thread start/stop transition (two concurrent toggles
+    // must not race the join/assign on auto_iris_thread_). Lock ordering:
+    // auto_iris_lifecycle_mu_ -> auto_iris_mu_.
+    std::mutex auto_iris_lifecycle_mu_;
+    std::thread auto_iris_thread_;
+    std::atomic<bool> auto_iris_stop_{true};
+    // Latched at the top of shutdown(): after this, no path may (re)start
+    // the monitor — a media-rebuild guard draining inside stop_grpc_server()
+    // would otherwise resurrect the thread mid-teardown.
+    std::atomic<bool> auto_iris_shutdown_{false};
+    void auto_iris_load_config();         // json mirror: toggle + optional overrides
+    void auto_iris_persist_locked();      // caller holds auto_iris_mu_
+    bool auto_iris_apply_target_locked(uint16_t target, const char* why);  // caller holds mu (HAL I/O outside)
+    void start_auto_iris();
+    void stop_auto_iris(bool reopen);
+    void stop_auto_iris_locked(bool reopen);  // caller holds auto_iris_lifecycle_mu_
+    // Media rebuilds free the FROM_MEDIA context the monitor samples exposure
+    // through; pause across the rebuild (same protocol as the AF stop/rebind
+    // around those paths), resume when the new context is live.
+    void pause_auto_iris_for_media_rebuild();
+    void resume_auto_iris_after_media_rebuild();
+    void auto_iris_loop();
+
+    // RAII pairing for pause/resume across a media rebuild — every exit path
+    // (including the failure returns that rebind AF) resumes the monitor.
+    class AutoIrisMediaPause {
+    public:
+        explicit AutoIrisMediaPause(CameraDaemon* daemon);
+        ~AutoIrisMediaPause();
+        AutoIrisMediaPause(const AutoIrisMediaPause&) = delete;
+        AutoIrisMediaPause& operator=(const AutoIrisMediaPause&) = delete;
+    private:
+        CameraDaemon* daemon_;
+    };
 
 #ifdef HAS_GRPC
     std::unique_ptr<CameraControlServiceImpl> camera_control_service_;
@@ -932,6 +1035,17 @@ private:
     HalIspImageConfig cached_isp_state_;
     bool isp_state_initialized_ = false;
     void init_isp_cache();  // Initialize cache from HAL or defaults
+    // True while cached_isp_state_ holds fallback defaults rather than values
+    // read from the hardware: equality against it proves nothing, so the
+    // same-value dedup stays bypassed until a real HAL write turns it false.
+    bool isp_cache_synthetic_ = false;
+    // Set when persist_isp_config() failed; a later no-op update retries the
+    // stale mirror instead of returning early and leaving it behind forever.
+    bool isp_persist_dirty_ = false;
+    // Serializes update_isp_settings (gRPC sync handlers run on the default
+    // thread pool, so concurrent ISP PUTs race the dedup compare against the
+    // in-flight cache write).
+    std::mutex isp_update_mu_;
 
     // Transform/image config cache. Runtime overrides (rotation/flip/dewarp/grayscale)
     // applied via dynamic_change_image_config() live only in the media context and are
@@ -997,8 +1111,17 @@ private:
     bool init_rtsp();
     bool init_encoded_publisher();
     bool init_ai_overlay();
+    /** Rebind VideoSource after MediaLibrary replaces its borrowed video contexts. */
+    bool resync_video_source_from_media_pipeline(const char* reason);
+    /** After a full-reinit rebuild, update config_.streams / config_.encoders
+     *  dims from the (fresh) HAL video/codec contexts. Identity (names,
+     *  mapping) never changes — only geometry. Called from the transform
+     *  full-reinit tail; ReconfigurePipeline does its own full discovery. */
+    void reconcile_stream_dims_from_media_pipeline(const char* reason);
     /** Re-register EncoderManager from get_codec_list after MediaLibrary reallocates codec contexts. */
-    void resync_encoders_from_media_pipeline();
+    bool resync_encoders_from_media_pipeline();
+    /** Finish a partially aborted encoder teardown and restore all live HAL registrations. */
+    bool recover_encoder_registrations_after_teardown_abort(const char* reason);
 
     /**
      * Post-change frame verify: poll the primary encoder stream for fresh encoded
@@ -1010,6 +1133,12 @@ private:
      * verify window. Constants kVerifyPollMs / kVerifyFreshMs live in the .cpp.
      */
     bool verify_primary_stream_frames(uint64_t budget_ms, std::string* primary_out = nullptr);
+    /** One-Hz video liveness monitor with rate-limited upstream-stall recovery. */
+    void poll_pipeline_stall_diagnostics();
+    /** Emit a one-shot cross-stage snapshot after a persistent video gap. */
+    void emit_pipeline_stall_snapshot(const std::string& primary_config_name,
+                                      const std::string& primary_media_name,
+                                      uint64_t encoded_gap_ms);
     void configure_osd();
     void register_subscribers();
 

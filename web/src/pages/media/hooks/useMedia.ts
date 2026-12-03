@@ -3,6 +3,7 @@ import {
   disableStream,
   enableStream,
   getPtzState,
+  getMediaConfig,
   reconfigureEncoder,
   setRtspEnabled,
   updateAiOverlay,
@@ -80,9 +81,23 @@ export const useUpdateEncoderConfig = () => {
  * Hot reload: Toggle RTSP server without restart
  * 通过 PUT /api/v1/media/rtsp
  */
-export const useSetRtspEnabled = () => useMutation({
+export const useRtspEnabled = () => useQuery({
+    queryKey: ['mediaRtspEnabled'],
+    queryFn: async () => {
+      const response = await getMediaConfig();
+      const enabled = response?.data?.rtsp?.enabled;
+      if (typeof enabled !== 'boolean') throw new Error('Invalid RTSP configuration');
+      return enabled;
+    },
+    refetchOnMount: 'always',
+  });
+
+export const useSetRtspEnabled = () => {
+  const queryClient = useQueryClient();
+  return useMutation({
     mutationFn: (enabled: boolean) => setRtspEnabled(enabled),
     onSuccess: (_resp, enabled) => {
+      queryClient.setQueryData(['mediaRtspEnabled'], enabled);
       toast.success(enabled ? 'RTSP 已启用' : 'RTSP 已停止');
     },
     onError: (err: any) => {
@@ -91,6 +106,7 @@ export const useSetRtspEnabled = () => useMutation({
       );
     },
   });
+};
 
 /**
  * Hot reload: Update AI overlay config without restart
@@ -245,14 +261,11 @@ export const useReconfigureEncoder = () => {
         queryClient,
         variables.stream_name
       );
-      // Resolution/codec/fps changed → stream identity changed. Force the player
-      // to reconnect so it fetches fresh SPS/PPS and waits for a clean IDR,
-      // instead of decoding transitional frames against the old reference
-      // (花屏/黑屏). Backend already invalidated the SPS cache, reset the UDS
-      // readLoop, and will force an IDR on the new WS connection (AddClient).
-      if (typeof window !== 'undefined') {
-        window.dispatchEvent(new CustomEvent('player-reload'));
-      }
+      // MediaSettings keeps the full-reconfigure mutation pending while this
+      // status refresh runs. The media page disconnects the old player for that
+      // whole interval, then connects once using the final codec/fallback stream.
+      // Do not also dispatch player-reload here: that used to reconnect a second
+      // time after frames had already resumed, causing a visible flash.
     },
     onError: (err: any) => {
       toast.error(

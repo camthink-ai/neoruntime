@@ -1,12 +1,144 @@
 package handlers
 
 import (
+	"reflect"
 	"testing"
 )
 
 func intPtr(v int32) *int32    { return &v }
 func uintPtr(v uint32) *uint32 { return &v }
-func boolPtr(v bool) *bool     { return &v }
+
+// -- Encoder validation tests --
+
+func TestValidateEncoderReconfig_AllNamedStreamsSupportH264AndH265(t *testing.T) {
+	for _, streamName := range []string{"main", "sub", "third"} {
+		for _, codec := range []string{"h264", "h265"} {
+			t.Run(streamName+"_"+codec, func(t *testing.T) {
+				err := ValidateEncoderReconfig(
+					streamName,
+					640, 384,
+					codec,
+					1_000_000,
+					30,
+					30,
+				)
+				if err != nil {
+					t.Fatalf("expected %s to support %s, got: %v", streamName, codec, err)
+				}
+			})
+		}
+	}
+}
+
+func TestValidatePipelineReconfig_Sink2SupportsH265(t *testing.T) {
+	err := ValidatePipelineReconfig([]PipelineStreamInput{{
+		StreamID:         "sink2",
+		InputWidth:       640,
+		InputHeight:      384,
+		InputFramerate:   30,
+		Codec:            "h265",
+		EncoderWidth:     640,
+		EncoderHeight:    384,
+		EncoderFramerate: 30,
+		EncoderBitrate:   1_000_000,
+		EncoderGOP:       30,
+	}})
+	if err != nil {
+		t.Fatalf("expected sink2/third pipeline stream to support h265, got: %v", err)
+	}
+}
+
+func TestValidateEncoderReconfig_UnknownStreamKeepsConservativeCodecRule(t *testing.T) {
+	err := ValidateEncoderReconfig(
+		"__unknown_stream_codec_test__",
+		640, 384,
+		"h265",
+		1_000_000,
+		30,
+		30,
+	)
+	if err == nil {
+		t.Fatal("expected an unknown dynamic stream to reject h265")
+	}
+}
+
+// addStreamRuleSnapshot mirrors the rule the stream-add handler registers
+// (AddStream in media.go): the codec and the size/fps of the add request.
+func addStreamRuleSnapshot(codec string, width, height, fps uint32) StreamValidationRule {
+	return StreamValidationRule{
+		MinWidth: 64, MaxWidth: width,
+		MinHeight: 64, MaxHeight: height,
+		WidthAlign: 2, HeightAlign: 2,
+		MinBitrate: 32000, MaxBitrate: 10000000,
+		MinFps: 1, MaxFps: fps,
+		MinGop: 1, MaxGop: 300,
+		AllowedCodecs: []string{codec},
+	}
+}
+
+// A built-in stream that went through the stream-delete and stream-add APIs
+// used to lose its table rule: the delete dropped it onto the h264-only
+// default rule and the add replaced it with the add-time snapshot.
+func TestStreamRules_BuiltinStreamsKeepTableRuleAcrossRemoveAndAdd(t *testing.T) {
+	for _, streamName := range []string{"main", "sub", "third"} {
+		t.Run(streamName, func(t *testing.T) {
+			RemoveStreamRule(streamName)
+			if err := ValidateEncoderReconfig(streamName, 640, 384, "h265", 1_000_000, 30, 30); err != nil {
+				t.Fatalf("after remove, %s must keep its table rule and accept h265, got: %v", streamName, err)
+			}
+
+			// Re-added as an h264 stream, exactly as the stream-add handler does.
+			RegisterStreamRule(streamName, addStreamRuleSnapshot("h264", 640, 384, 30))
+			if err := ValidateEncoderReconfig(streamName, 640, 384, "h265", 1_000_000, 30, 30); err != nil {
+				t.Fatalf("after a remove + add cycle, %s must still accept h265, got: %v", streamName, err)
+			}
+			if err := ValidateEncoderReconfig(streamName, 1280, 720, "h265", 1_000_000, 30, 30); err != nil {
+				t.Fatalf("%s must not be capped at its add-time size, got: %v", streamName, err)
+			}
+			if rule := getRule(streamName); !reflect.DeepEqual(rule, builtinStreamRules[streamName]) {
+				t.Fatalf("%s must resolve to its table rule, got %+v", streamName, rule)
+			}
+		})
+	}
+
+	// The table limits (not the add-time snapshot limits) bound the stream.
+	if err := ValidateEncoderReconfig("third", 640, 384, "h265", 8_000_000, 30, 30); err == nil {
+		t.Fatal("third must keep its table bitrate cap")
+	}
+	if err := ValidateEncoderReconfig("main", 640, 384, "h265", 1_000_000, 60, 30); err != nil {
+		t.Fatalf("main must not be capped at its add-time fps, got: %v", err)
+	}
+}
+
+// Streams that are not built-in keep the add-time snapshot and fall back to
+// the conservative default rule once removed.
+func TestStreamRules_DynamicStreamsKeepSnapshotAndDefaultRule(t *testing.T) {
+	const streamName = "__dynamic_stream_rules_test__"
+	RemoveStreamRule(streamName) // start from the default rule
+
+	if err := ValidateEncoderReconfig(streamName, 960, 540, "h264", 1_000_000, 30, 30); err != nil {
+		t.Fatalf("default rule should accept a plain h264 stream, got: %v", err)
+	}
+
+	RegisterStreamRule(streamName, addStreamRuleSnapshot("h264", 640, 384, 30))
+	if err := ValidateEncoderReconfig(streamName, 640, 384, "h264", 1_000_000, 30, 30); err != nil {
+		t.Fatalf("snapshot should accept the parameters it was added with, got: %v", err)
+	}
+	if err := ValidateEncoderReconfig(streamName, 640, 384, "h265", 1_000_000, 30, 30); err == nil {
+		t.Fatal("snapshot must only allow the codec the stream was added with")
+	}
+	if err := ValidateEncoderReconfig(streamName, 960, 540, "h264", 1_000_000, 30, 30); err == nil {
+		t.Fatal("snapshot must cap the stream at its add-time size")
+	}
+
+	RemoveStreamRule(streamName)
+	if err := ValidateEncoderReconfig(streamName, 960, 540, "h264", 1_000_000, 30, 30); err != nil {
+		t.Fatalf("after remove a dynamic stream must fall back to the default rule, got: %v", err)
+	}
+	if err := ValidateEncoderReconfig(streamName, 960, 540, "h265", 1_000_000, 30, 30); err == nil {
+		t.Fatal("default rule must keep rejecting h265 for unknown streams")
+	}
+}
 
 // -- ValidateISPUpdate tests --
 

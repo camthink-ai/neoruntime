@@ -90,13 +90,7 @@ export default function Image() {
     return `${baseUrl}/api/v1/h264/${effectiveStreamId}?token=${encodeURIComponent(token)}`;
   };
 
-  const [currentStreamUrl, setCurrentStreamUrl] = useState<string>(
-    getCurrentStreamUrl()
-  );
-
-  useEffect(() => {
-    setCurrentStreamUrl(getCurrentStreamUrl());
-  }, [effectiveStreamId]);
+  const currentStreamUrl = getCurrentStreamUrl();
 
   const handleStreamChange = (streamId: string) => {
     if (streamId === 'main' || streamId === 'sub' || streamId === 'third') {

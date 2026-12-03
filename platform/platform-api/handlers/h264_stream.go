@@ -5,6 +5,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"aipc/platform/common/logger"
@@ -82,15 +83,44 @@ type clientSender struct {
 	conn *websocket.Conn
 	ch   chan []byte
 	quit chan struct{}
+	// synced flips true once this client has received a real keyframe in
+	// THIS session; until then sendLoop holds mid-GOP delta frames (their
+	// references predate the connection, so decoding them corrupts the
+	// picture until the next IDR). started bounds the wait: a stream that
+	// somehow stops producing keyframes degrades to pass-through instead of
+	// black-screening the client forever.
+	synced  atomic.Bool
+	started time.Time
 }
 
 // newClientSender builds a clientSender with a bounded send queue.
 func newClientSender(conn *websocket.Conn) *clientSender {
 	return &clientSender{
-		conn: conn,
-		ch:   make(chan []byte, clientSendQueue),
-		quit: make(chan struct{}),
+		conn:    conn,
+		ch:      make(chan []byte, clientSendQueue),
+		quit:    make(chan struct{}),
+		started: time.Now(),
 	}
+}
+
+// clientSyncGateTimeout bounds how long the per-client keyframe gate may hold
+// delta frames before degrading to pass-through. Generously above the worst
+// natural GOP interval (gop=60 @30fps ≈ 2s) so the forced/natural IDR wins
+// the race in every healthy case.
+const clientSyncGateTimeout = 3 * time.Second
+
+// clientGatePasses decides whether a frame may be delivered to a client.
+// Unsynced clients only get keyframes (header FrameType==0); after the gate
+// timeout everything passes, matching the pre-gate behavior. Pure helper so
+// the decision table is unit-testable.
+func clientGatePasses(frame []byte, synced bool, elapsed time.Duration) (pass, syncedAfter bool) {
+	if synced {
+		return true, true
+	}
+	if len(frame) > 4 && frame[4] == 0 { // V2 header FrameType: 0 = keyframe
+		return true, true
+	}
+	return elapsed >= clientSyncGateTimeout, false
 }
 
 // H264Stream represents an H264 stream via UDS + WebSocket
@@ -316,7 +346,8 @@ func (s *H264Stream) connectAndRead() error {
 				s.StreamID, seq, pts, dts, int64(pts)-int64(dts), isKeyframe)
 		}
 
-		// Always track keyframes for periodic IDR requests (works even without clients)
+		// Always run keyframe detection (broadcast needs it); the periodic IDR
+		// request inside is viewer-gated — see trackKeyframes.
 		isKeyframeFinal := s.trackKeyframes(payload, isKeyframe, (flags&0x01) != 0, seq)
 
 		// Check if we have clients before broadcasting
@@ -381,7 +412,11 @@ func min(a, b int) int {
 }
 
 // trackKeyframes tracks keyframe/IDR frames and requests periodic IDR frames from encoder
-// This runs even without clients to ensure encoder generates IDR frames at regular intervals
+// Keyframe detection runs on every frame (broadcast needs it); the periodic IDR
+// request is viewer-gated: with zero WS clients a forced IDR reaches nobody —
+// it only spikes encoder bitrate and floods the log (e.g. sub stream gop=60
+// trips the default 30-frame interval forever). Viewer join still gets an
+// immediate IDR via connectAndRead / AddClient.
 // Returns: isKeyframe (true if this frame is an IDR or keyframe)
 func (s *H264Stream) trackKeyframes(data []byte, isKeyframe bool, isKeyframeFromFlags bool, seq uint64) bool {
 	nals := splitNALUnits(data)
@@ -409,6 +444,12 @@ func (s *H264Stream) trackKeyframes(data []byte, isKeyframe bool, isKeyframeFrom
 		isKeyframe = hasIDR
 	}
 
+	// Snapshot viewer count before taking keyframeMu so the two locks never nest
+	// (broadcastNAL holds ClientsMux while fans use it).
+	s.ClientsMux.RLock()
+	hasViewers := len(s.Clients) > 0
+	s.ClientsMux.RUnlock()
+
 	// Request keyframe periodically if we don't see natural keyframes
 	// This ensures we get IDR frames at regular intervals for MSE to handle GOP>0 correctly
 	s.keyframeMu.Lock()
@@ -418,8 +459,12 @@ func (s *H264Stream) trackKeyframes(data []byte, isKeyframe bool, isKeyframeFrom
 	if isKeyframe {
 		s.lastKeyframeSeq = seq
 	} else if seq-s.lastKeyframeSeq >= uint64(s.keyframeInterval) {
-		// Haven't seen a keyframe in GOP interval, request one
-		s.requestKeyframe()
+		// Haven't seen a keyframe in GOP interval, request one — only with
+		// viewers connected. Reset the tracker either way so the request
+		// cadence is unchanged once a viewer joins.
+		if hasViewers {
+			s.requestKeyframe()
+		}
 		s.lastKeyframeSeq = seq
 	}
 	s.keyframeMu.Unlock()
@@ -507,6 +552,50 @@ func splitNALUnits(data []byte) [][]byte {
 	return nals
 }
 
+// mergeParameterSets folds extracted parameter-set NALs into the cache. An
+// SPS-led unit starts a new generation (replace); a PPS-only unit extends the
+// current set but never starts one — a PPS without its SPS is undecodable.
+func (s *H264Stream) mergeParameterSets(nalType int, params [][]byte) {
+	s.spsPPSMux.Lock()
+	defer s.spsPPSMux.Unlock()
+	if nalType == 7 {
+		s.spsPPS = params
+		return
+	}
+	if len(s.spsPPS) == 0 {
+		return
+	}
+	s.spsPPS = append(s.spsPPS, params...)
+	if len(s.spsPPS) > 2 {
+		s.spsPPS = s.spsPPS[len(s.spsPPS)-2:]
+	}
+}
+
+// extractParameterSets walks an AVCC access unit and returns the SPS/PPS
+// NALs, each re-prefixed with its own 4-byte length. Slices (and everything
+// else) are excluded so the cache can never carry a decodable frame.
+func extractParameterSets(frameData []byte) [][]byte {
+	var out [][]byte
+	for len(frameData) >= 8 {
+		size := int(binary.BigEndian.Uint32(frameData[0:4]))
+		if size <= 0 || 4+size > len(frameData) {
+			break
+		}
+		nal := frameData[4 : 4+size]
+		if len(nal) > 0 {
+			switch nal[0] & 0x1f {
+			case 7, 8: // SPS, PPS
+				entry := make([]byte, 4+size)
+				binary.BigEndian.PutUint32(entry[0:4], uint32(size))
+				copy(entry[4:], nal)
+				out = append(out, entry)
+			}
+		}
+		frameData = frameData[4+size:]
+	}
+	return out
+}
+
 // requestKeyframe sends a keyframe request to camera-daemon
 func (s *H264Stream) requestKeyframe() {
 	s.connMu.Lock()
@@ -517,7 +606,9 @@ func (s *H264Stream) requestKeyframe() {
 		if err != nil {
 			logger.Warn("H264 UDS: failed to request keyframe for %s: %v", s.StreamID, err)
 		} else {
-			logger.Info("H264 UDS: requested keyframe for %s", s.StreamID)
+			// Routine control traffic (every viewer join / UDS reconnect / GOP
+			// watchdog tick) — Debug, or it floods the log at 1+/sec per stream.
+			logger.Debug("H264 UDS: requested keyframe for %s", s.StreamID)
 		}
 	}
 }
@@ -594,6 +685,11 @@ func (s *H264Stream) sendLoop(cs *clientSender) {
 		case <-cs.quit:
 			return
 		case frame := <-cs.ch:
+			pass, synced := clientGatePasses(frame, cs.synced.Load(), time.Since(cs.started))
+			if !pass {
+				continue
+			}
+			cs.synced.Store(synced)
 			_ = cs.conn.SetWriteDeadline(time.Now().Add(wsWriteTimeout))
 			t0 := time.Now()
 			err := cs.conn.WriteMessage(websocket.BinaryMessage, frame)
@@ -643,21 +739,16 @@ func (s *H264Stream) broadcastNAL(frameData []byte, isKeyframe bool, pts90kHz ui
 	// stale init segments after resolution/bitrate/codec changes.
 	if len(frameData) >= 5 {
 		nalType := frameData[4] & 0x1f
-		if nalType == 7 { // SPS — start of a new parameter set
-			s.spsPPSMux.Lock()
-			cached := make([]byte, len(frameData))
-			copy(cached, frameData)
-			s.spsPPS = [][]byte{cached} // Replace, don't append
-			s.spsPPSMux.Unlock()
-		} else if nalType == 8 { // PPS — append to current set
-			s.spsPPSMux.Lock()
-			cached := make([]byte, len(frameData))
-			copy(cached, frameData)
-			s.spsPPS = append(s.spsPPS, cached)
-			if len(s.spsPPS) > 2 {
-				s.spsPPS = s.spsPPS[len(s.spsPPS)-2:]
+		// Cache ONLY the parameter-set NALs, never the whole access unit:
+		// an IDR frame is [len][SPS][len][PPS][len][IDR-slice] in AVCC, so
+		// caching frameData wholesale stored a stale decodable IDR. AddClient
+		// then injected that old keyframe into every fresh connection and the
+		// following mid-GOP deltas referenced frames the client never saw —
+		// macroblock corruption until the next real IDR.
+		if nalType == 7 || nalType == 8 {
+			if params := extractParameterSets(frameData); len(params) > 0 {
+				s.mergeParameterSets(int(nalType), params)
 			}
-			s.spsPPSMux.Unlock()
 		}
 	}
 
