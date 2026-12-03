@@ -230,6 +230,18 @@ static ConfigManagerInteractor **find_gst_mode_interactor_slot()
     return nullptr;
 }
 
+/*
+ * F5 remediation: a pipeline reconfigure (reconfigure_pipeline) rebuilds the
+ * GStreamer graph inside the vendor plugin and nulls the plugin's
+ * gst_mode_config_manager_interactor slot, but our registration stays alive in
+ * the vendor registry for the whole process (first-call-wins, never freed — a
+ * second create() only trips validate_sensor_index_uniqueness). Keep our own
+ * reference and re-attach it to the slot instead of re-creating: the registry
+ * holding the registration guarantees the object outlives every rebuild.
+ */
+std::mutex g_standalone_interactor_mu;
+ConfigManagerInteractor *g_standalone_interactor = nullptr;
+
 static bool ensure_standalone_encoder_interactor(std::string *err_out)
 {
     auto fail = [&](const std::string &msg) {
@@ -241,10 +253,23 @@ static bool ensure_standalone_encoder_interactor(std::string *err_out)
         return false;
     };
 
+    std::lock_guard<std::mutex> lock(g_standalone_interactor_mu);
+
     ConfigManagerInteractor **slot = find_gst_mode_interactor_slot();
     if (slot == nullptr)
     {
         return fail("gst_mode_config_manager_interactor not found (medialib plugin not loaded)");
+    }
+    if (g_standalone_interactor != nullptr)
+    {
+        /* Reconfigure nulled the slot (or another owner overwrote it) while our
+         * registration lives on in the vendor registry — re-attach it. */
+        if (*slot != g_standalone_interactor)
+        {
+            *slot = g_standalone_interactor;
+            HAL_LOG_INFO("hailo15_codec: re-attached standalone encoder interactor after pipeline rebuild");
+        }
+        return true;
     }
     if (*slot != nullptr)
     {
@@ -334,7 +359,8 @@ static bool ensure_standalone_encoder_interactor(std::string *err_out)
         return fail("ConfigManagerInteractor::create failed (" +
                     std::to_string(static_cast<int>(interactor_exp.error())) + ")");
     }
-    *slot = interactor_exp.value().release();
+    g_standalone_interactor = interactor_exp.value().release();
+    *slot = g_standalone_interactor;
     HAL_LOG_INFO("hailo15_codec: standalone encoder interactor registered (profile HAL_STANDALONE, sensor 1)");
     return true;
 }
@@ -363,33 +389,15 @@ static int hw_codec_init(const HalCodecConfig *config, void **codec_ctx_return)
         return hailo15_ml_err(enc_exp.error());
     }
     MediaLibraryEncoderPtr enc = enc_exp.value();
+    /* Attaches the profile (incl. OSD/privacy_mask sections merged into `json` by
+     * resolve_hw_encoder_json) to every encoded buffer — this is how the declarative
+     * OSD/privacy-mask blenders of medialib 1.13 find their config. Must be set before
+     * set_config(). */
     enc->add_config_attacher(true);
     media_library_return ret = enc->set_config(json);
     if (ret != MEDIA_LIBRARY_SUCCESS)
     {
         return hailo15_ml_err(ret);
-    }
-    if (ext && (ext->osd_config_json || ext->osd_config_path))
-    {
-        std::string osd_json = "{}";
-        if (ext->osd_config_json && ext->osd_config_json[0])
-        {
-            osd_json = ext->osd_config_json;
-        }
-        else if (ext->osd_config_path)
-        {
-            auto opt = files_utils::read_string_from_file(ext->osd_config_path);
-            if (!opt.has_value())
-            {
-                return HAL_ERR_RESULT;
-            }
-            osd_json = opt.value();
-        }
-        auto osd_blender = enc->get_osd_blender();
-        if (osd_blender)
-        {
-            (void)osd_blender->configure(osd_json);
-        }
     }
     auto *cc = static_cast<HalCodecContext *>(std::calloc(1, sizeof(HalCodecContext)));
     if (!cc)
@@ -1118,8 +1126,37 @@ static int hailo15_codec_unsubscribe(void *codec_ctx, HalCodecFrameCallback call
         return HAL_ERR_INVALID_ARG;
     }
     std::string eid = cc->codec_name;
-    std::lock_guard<std::recursive_mutex> lock(priv->mutex);
-    priv->codec_packet_subscribers.erase(eid);
+    {
+        std::lock_guard<std::recursive_mutex> lock(priv->mutex);
+        priv->codec_packet_subscribers.erase(eid);
+    }
+    /* The dispatch thread copies the subscriber under priv->mutex and
+     * invokes it AFTER unlocking, so erasing the map entry does not stop
+     * an already-copied callback. Wait for THIS eid's in-flight copies to
+     * finish before returning: the caller (EncoderManager::destroy) drops
+     * its release-only bookkeeping for this ctx once we return, and a late
+     * callback would take the unknown-ctx path and leak the packet buffer.
+     * Per-eid wait (not global): sibling streams still producing must not
+     * turn this teardown into a spurious timeout. A timeout must propagate
+     * (HAL_ERR_TIMEOUT): the map entry is already erased so no NEW dispatch
+     * will find a subscriber, but the caller must NOT proceed to free the
+     * ctx — a copied callback is still running inside it. */
+    {
+        std::unique_lock<std::mutex> in_flight_lk(priv->packet_cb_mu);
+        const auto eid_quiesced = [priv, &eid] {
+            const auto it = priv->packet_cb_in_flight.find(eid);
+            return it == priv->packet_cb_in_flight.end() || it->second <= 0;
+        };
+        if (!priv->packet_cb_cv.wait_for(in_flight_lk, std::chrono::milliseconds(500),
+                                         eid_quiesced))
+        {
+            HAL_LOG_ERROR("hailo15_media: unsubscribe('%s') timed out with a "
+                          "packet callback still in flight — reporting "
+                          "HAL_ERR_TIMEOUT so the caller does not free the "
+                          "ctx under the live callback", eid.c_str());
+            return HAL_ERR_TIMEOUT;
+        }
+    }
     return HAL_OK;
 }
 
@@ -1419,7 +1456,18 @@ static int hailo15_codec_force_idr(void *codec_ctx)
     {
         return HAL_ERR_INVALID_ARG;
     }
-    MediaLibraryEncoderPtr enc = from_media_encoder(priv, cc);
+    /* Copy the shared_ptr under the lock, then call with NO locks held:
+       force_keyframe() can block indefinitely inside GStreamer on a stalled
+       pipeline (gst_pad_send_event waiting on pad locks — field deadlock
+       10-29), and priv->mutex serializes every other codec op on this media
+       instance, so holding it across the call wedges encode/stats/reconfigure
+       for the whole pipeline. The shared_ptr keeps the encoder object alive
+       even if a concurrent media reinit drops the map's reference first. */
+    MediaLibraryEncoderPtr enc;
+    {
+        std::lock_guard<std::recursive_mutex> lock(priv->mutex);
+        enc = from_media_encoder(priv, cc);
+    }
     if (!enc)
     {
         return HAL_ERR_INVALID_STATE;

@@ -117,13 +117,33 @@ inline void refresh_all_context_configs(Hailo15MediaPriv *priv, HalMediaContext 
 
 /**
  * Updates one frontend output_resolution_t and optionally global input format, then set_override_parameters().
+ *
+ * @param keep_suspended  When true, the per-stream feed suspend flag set before
+ *                        the vendor call is NOT cleared after it returns — the
+ *                        caller (try_light_reconfigure) manages the suspend
+ *                        window for ALL streams and clears everything via its
+ *                        FeedResumeGuard. This prevents the inner per-stream
+ *                        clear from re-opening the feed while a subsequent
+ *                        iteration's vendor stop/start (which stops the ENTIRE
+ *                        pipeline) is still in flight. Default false preserves
+ *                        the standalone-call behavior (suspend → vendor → resume).
+ * @param clear_osd_on_geometry_change  When true and the encoder dimensions really change,
+ *                        the stream's OSD overlays are dropped from the profile that is
+ *                        applied (the privacy mask is still rescaled). See the comment at the
+ *                        call site of clear_encoder_osd() for why carrying them is unsafe.
+ * @param dropped_osd   When non-null, receives what was dropped, as rescaled right before
+ *                        the drop. The caller puts it back if the change fails and nothing
+ *                        else will (restore_dropped_osd()).
  */
 inline int apply_frontend_stream_override(const MediaLibraryPtr &ml, const std::string &stream_id,
                                           const std::optional<std::pair<uint32_t, uint32_t>> &resolution,
                                           const std::optional<uint32_t> &framerate,
                                           const std::optional<HalPixelFormat> &format,
                                           const std::optional<uint32_t> &pool_max,
-                                          Hailo15MediaPriv *priv_for_osd = nullptr)
+                                          Hailo15MediaPriv *priv_for_osd = nullptr,
+                                          bool keep_suspended = false,
+                                          bool clear_osd_on_geometry_change = false,
+                                          config_stream_osd_t *dropped_osd = nullptr)
 {
     auto prof_exp = ml->get_current_profile();
     if (!prof_exp)
@@ -143,9 +163,17 @@ inline int apply_frontend_stream_override(const MediaLibraryPtr &ml, const std::
         found = true;
         if (resolution.has_value())
         {
-            const auto [w, h] = resolution.value();
+            uint32_t w = resolution.value().first;
+            uint32_t h = resolution.value().second;
             if (w > 0U && h > 0U)
             {
+                /* Landscape guard (Pass B convention): config dimensions are
+                 * ALWAYS landscape; medialib swaps internally for 90/270.
+                 * Without this clamp the light path can write portrait dims
+                 * into the live profile while the heavy path (generate_config)
+                 * forces landscape for the same request — asymmetric configs
+                 * and the double-swap FEED_STALL signature. */
+                if (w < h) { std::swap(w, h); }
                 res.dimensions.destination_width = w;
                 res.dimensions.destination_height = h;
                 new_w = w;
@@ -187,11 +215,35 @@ inline int apply_frontend_stream_override(const MediaLibraryPtr &ml, const std::
                     kv.second.encoding);
             }
         }
-        /* Preserve OSD + static privacy mask across the resolution change by rescaling (relative
-         * overlay positions and image dims auto-adapt; absolute font/line/outline and privacy-mask
-         * vertices are rescaled). set_override_parameters() does NOT reconfigure the blenders, so
-         * they are pushed again below via configure_osd()/configure_privacy_mask(). */
+        /* The static privacy mask is carried across the resolution change by rescaling (its
+         * vertices are absolute). Since medialib 1.13 the blender reads masking per frame from
+         * the profile, so applying the rescaled profile below is sufficient. */
         hailo15::osd_ml::rescale_stream_osd_and_masking(p, stream_id, old_enc_w, old_enc_h, new_w, new_h);
+        /* OSD overlays must NOT travel through the change. Their origins are relative, yet the
+         * offset the DSP rejects right after a light-path change is a text overlay's origin times
+         * the OLD frame width (1212 for x = 0.948 and a 1280-wide source, i.e. resolved while the
+         * encoder still had the old size negotiated). Inside the new frame that would only
+         * misplace the text; outside it the DSP refuses the blend ("Overlay x_offset (1212) is
+         * outside the image width (960)"), the encoder pipeline posts "Internal data stream error"
+         * and never accepts input again. It is intermittent: measured on a bench unit 2026-12-01,
+         * main 1280x720 -> 960x540 with a text overlay at x = 0.948 stalled 3 times in 8 switches,
+         * always on the first frame, and the rejected offset was always a text overlay's. With no
+         * overlay on the stream the same switch never stalled (6 of 6). The vendor's exact condition
+         * is not known; the caller therefore drops the overlays here and returns only after the
+         * stream produced a frame at the new size, so the app's OSD replay - it follows every
+         * reconfigure - is not applied while the old size is still negotiated. */
+        if (clear_osd_on_geometry_change && (old_enc_w != new_w || old_enc_h != new_h))
+        {
+            if (dropped_osd)
+            {
+                const auto eos_it = p.encoded_output_streams.find(stream_id);
+                if (eos_it != p.encoded_output_streams.end())
+                {
+                    *dropped_osd = eos_it->second.osd;
+                }
+            }
+            clear_encoder_osd(p, &stream_id);
+        }
         if (priv_for_osd)
         {
             std::lock_guard<std::recursive_mutex> lock(priv_for_osd->mutex);
@@ -205,16 +257,22 @@ inline int apply_frontend_stream_override(const MediaLibraryPtr &ml, const std::
         p.application_settings.application_input_streams.format = hal_pixel_to_hailo(format.value());
     }
 
-    /* On a resolution change, suspend encoder feeding for this stream around
-     * set_override_parameters(). While the pipeline is stopping/restarting the encoder is
-     * reconfigured to the new geometry; if it receives a buffer whose stride doesn't match the
-     * new geometry -> update_stride() fails (VCEnc -3, silent) -> the encoder stalls and never
-     * releases its buffers -> the frontend multi_resize_output pool can't drain -> "Timeout
-     * waiting for used buffers" + "auto_feed add_buffer failed". The suspend flag is checked by
-     * BOTH the auto-feed frontend bridge AND the manual input_frame() codec op, so feeding is
-     * paused whether the app uses auto_feed or feeds frames itself. Held suspended across the
-     * set_override_parameters() call and a short post-switch window (see below), then cleared. */
-    const bool feed_suspend = (priv_for_osd != nullptr) && (new_w > 0U) && (new_h > 0U);
+    /* On ANY light-path change (resolution OR framerate), suspend encoder
+     * feeding for this stream around set_override_parameters(). While the
+     * pipeline is stopping/restarting the encoder is reconfigured; if it
+     * receives a buffer whose stride or timing doesn't match the new state
+     * -> update_stride() fails (VCEnc -3, silent) -> the encoder stalls and
+     * never releases its buffers -> the frontend multi_resize_output pool
+     * can't drain -> "Timeout waiting for used buffers" + "auto_feed
+     * add_buffer failed". The suspend flag is checked by BOTH the auto-feed
+     * frontend bridge AND the manual input_frame() codec op, so feeding is
+     * paused whether the app uses auto_feed or feeds frames itself.
+     *
+     * Previously this only engaged for resolution changes (new_w>0 && new_h>0);
+     * a pure-fps light-path change left feeding live during the vendor's
+     * internal stop/start window — exactly the race the old UAF hit. */
+    const bool feed_suspend = (priv_for_osd != nullptr) &&
+        (resolution.has_value() || framerate.has_value());
     if (feed_suspend)
     {
         std::lock_guard<std::recursive_mutex> lock(priv_for_osd->mutex);
@@ -222,7 +280,13 @@ inline int apply_frontend_stream_override(const MediaLibraryPtr &ml, const std::
     }
     media_library_return r = ml->set_override_parameters(p);
 
-    if (feed_suspend)
+    /* Clear the suspend flag ONLY when the caller isn't managing the
+     * lifecycle. In try_light_reconfigure's batch loop, an early clear
+     * here re-opens this stream's feed while the NEXT iteration's vendor
+     * stop/start (which stops the entire pipeline, not just one stream)
+     * is still tearing down — the rapid-switch SEGV race. keep_suspended
+     * defers the clear to the caller's FeedResumeGuard. */
+    if (feed_suspend && !keep_suspended)
     {
         std::lock_guard<std::recursive_mutex> lock(priv_for_osd->mutex);
         priv_for_osd->encoder_feed_suspended[stream_id] = false;
@@ -233,32 +297,10 @@ inline int apply_frontend_stream_override(const MediaLibraryPtr &ml, const std::
         return hailo15_ml_err(r);
     }
 
-    /* set_override_parameters() does NOT reconfigure the blenders (the encoder instance
-     * persists). For the static privacy mask this is fixable: the privacy-mask blender is public
-     * and takes the struct directly, so re-push the rescaled config (vertices are absolute px).
-     *
-     * OSD, however, cannot be cleanly re-applied from the HAL in this medialib version:
-     * configure_osd() is private, osd::Blender::configure() needs an internally-serialized
-     * string, and add_overlay() expects osd::ImageOverlay (a different type than the profile's
-     * global ImageOverlay). So the OSD blender keeps its existing overlays across the change.
-     * The overlay x/y and image width/height are relative (0..1), so they track the new frame on
-     * their own; only font_size/line_thickness/outline_size (rescaled in the profile above) are
-     * not pushed to the persisted blender. (A full MediaLibrary reinit would re-create the
-     * encoder and pick up the rescaled OSD config.) */
-    if (new_w > 0U && new_h > 0U)
-    {
-        auto enc_it = ml->m_encoders.find(stream_id);
-        auto eos_it = p.encoded_output_streams.find(stream_id);
-        if (enc_it != ml->m_encoders.end() && enc_it->second &&
-            eos_it != p.encoded_output_streams.end())
-        {
-            auto pm_blender = enc_it->second->get_privacy_mask_blender();
-            if (pm_blender)
-            {
-                (void)pm_blender->configure(std::make_unique<privacy_mask_config_t>(eos_it->second.masking));
-            }
-        }
-    }
+    /* Since medialib 1.13 the OSD/privacy-mask blenders read their config from the
+     * profile attached to each encoded buffer, so set_override_parameters() above
+     * is all that is needed for the rescaled OSD + masking to take effect — no
+     * blender re-push (the pre-1.13 workaround) is required any more. */
 
     return HAL_OK;
 }

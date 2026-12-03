@@ -21,10 +21,12 @@ import (
 	"syscall"
 	"time"
 
+	"aipc/platform/app-manager/stopbudget"
 	"aipc/platform/common/logger"
 
 	"github.com/containerd/containerd"
 	"github.com/containerd/containerd/cio"
+	"github.com/containerd/containerd/errdefs"
 	"github.com/containerd/containerd/images"
 	"github.com/containerd/containerd/mount"
 	"github.com/containerd/containerd/namespaces"
@@ -40,6 +42,23 @@ type Client struct {
 	client    *containerd.Client
 	namespace string
 	rootDir   string // containerd root directory (e.g., /data/aipc-data/containerd)
+}
+
+// SavedImagesDir is the persistent archive directory used to rebuild
+// containerd image metadata after an OS upgrade or storage repair.
+const SavedImagesDir = "/data/apps/images"
+
+// SavedImageTarPath returns the recovery archive path for an installed app.
+func SavedImageTarPath(appID string) string {
+	return filepath.Join(SavedImagesDir, appID+".tar")
+}
+
+// SavedImageDigestsPath returns the sidecar recorded next to a recovery
+// archive at publication time. It maps each image reference to the digest
+// containerd held when the archive was saved, proving whether the archive
+// still matches the images behind an app's current references.
+func SavedImageDigestsPath(appID string) string {
+	return SavedImageTarPath(appID) + ".digests.json"
 }
 
 // ContainerInfo holds information about a running container
@@ -179,24 +198,29 @@ func (c *Client) ImportImage(ctx context.Context, imagePath, imageName string) (
 		return "", fmt.Errorf("no images found in tar file")
 	}
 
-	// Get the imported image
+	// docker save archives can contain several images. Import registers every
+	// image, but none is guaranteed to be unpacked, so prepare all of them. A
+	// later reference reconciliation step maps the archived tags to the app
+	// manifest's normalized names.
+	for _, imported := range imgs {
+		logger.Info("Image imported: %s", imported.Name)
+		image, getErr := c.client.GetImage(ctx, imported.Name)
+		if getErr != nil {
+			return "", fmt.Errorf("failed to get imported image %s: %w", imported.Name, getErr)
+		}
+		if unpackErr := image.Unpack(ctx, "overlayfs"); unpackErr != nil {
+			// Preserve the existing import contract: an already-unpacked image
+			// can report an error here, and the definitive availability check is
+			// performed by EnsureImageUnpacked below.
+			logger.Warn("Failed to unpack image %s (may already be unpacked): %v", imported.Name, unpackErr)
+		} else {
+			logger.Info("Image unpacked successfully: %s", imported.Name)
+		}
+	}
+
+	// The first imported image remains the primary return value for backwards
+	// compatibility with the install API.
 	img := imgs[0]
-	logger.Info("Image imported: %s", img.Name)
-
-	// IMPORTANT: Unpack the image to create snapshots
-	// Without this, CreateContainer will fail with "parent snapshot does not exist"
-	image, err := c.client.GetImage(ctx, img.Name)
-	if err != nil {
-		return "", fmt.Errorf("failed to get imported image: %w", err)
-	}
-
-	// Unpack using the default snapshotter (overlayfs)
-	if err := image.Unpack(ctx, "overlayfs"); err != nil {
-		// Log warning but don't fail - some images might already be unpacked
-		logger.Warn("Failed to unpack image (may already be unpacked): %v", err)
-	} else {
-		logger.Info("Image unpacked successfully: %s", img.Name)
-	}
 
 	// If the caller requested a specific image name, re-tag the imported image
 	// so that spec.image in the manifest remains the authoritative reference.
@@ -249,12 +273,9 @@ func (c *Client) TagImage(ctx context.Context, sourceRef, targetRef string) erro
 	return nil
 }
 
-// EnsureImageUnpacked unpacks an already-imported image into overlayfs
-// snapshots when it has none. ImportImage only unpacks the first image of a
-// multi-image archive, so references satisfied from later entries still need
-// their snapshots before CreateContainer can use them. Like ImportImage, an
-// unpack error is not fatal here — the image may already be unpacked, and a
-// genuinely broken unpack resurfaces at container creation.
+// EnsureImageUnpacked prepares an already-imported image for container
+// creation. An unpack error is returned so callers never treat an unusable
+// image record as a successful recovery.
 func (c *Client) EnsureImageUnpacked(ctx context.Context, ref string) error {
 	ctx = namespaces.WithNamespace(ctx, c.namespace)
 
@@ -270,39 +291,125 @@ func (c *Client) EnsureImageUnpacked(ctx context.Context, ref string) error {
 		return nil
 	}
 	if err := image.Unpack(ctx, "overlayfs"); err != nil {
-		logger.Warn("Failed to unpack image %s (may already be unpacked): %v", ref, err)
+		return fmt.Errorf("failed to unpack image %s: %w", ref, err)
 	}
 	return nil
 }
 
-// SaveImageTar copies the image tar file to the persistent images directory
-// for self-healing recovery after power loss.
-func SaveImageTar(appID, srcPath string) error {
-	imagesDir := "/data/apps/images"
-	if err := os.MkdirAll(imagesDir, 0755); err != nil {
-		return fmt.Errorf("failed to create images dir: %w", err)
-	}
-
-	dstPath := filepath.Join(imagesDir, appID+".tar")
+func stageImageTarAt(srcPath, destinationDir string) (string, error) {
 	src, err := os.Open(srcPath)
 	if err != nil {
-		return fmt.Errorf("failed to open source: %w", err)
+		return "", fmt.Errorf("failed to open source: %w", err)
 	}
 	defer src.Close()
 
-	dst, err := os.Create(dstPath)
-	if err != nil {
-		return fmt.Errorf("failed to create dest: %w", err)
+	if err := os.MkdirAll(destinationDir, 0755); err != nil {
+		return "", fmt.Errorf("failed to create images dir: %w", err)
 	}
-	defer dst.Close()
+	dst, err := os.CreateTemp(destinationDir, ".image-recovery-*.tmp")
+	if err != nil {
+		return "", fmt.Errorf("failed to create temporary archive: %w", err)
+	}
+	tmpPath := dst.Name()
+	keep := false
+	defer func() {
+		if !keep {
+			os.Remove(tmpPath)
+		}
+	}()
 
 	if _, err := io.Copy(dst, src); err != nil {
-		os.Remove(dstPath)
-		return fmt.Errorf("failed to copy: %w", err)
+		dst.Close()
+		return "", fmt.Errorf("failed to copy: %w", err)
+	}
+	if err := dst.Sync(); err != nil {
+		dst.Close()
+		return "", fmt.Errorf("failed to sync temporary archive: %w", err)
+	}
+	if err := dst.Close(); err != nil {
+		return "", fmt.Errorf("failed to close temporary archive: %w", err)
+	}
+	if err := os.Chmod(tmpPath, 0644); err != nil {
+		return "", fmt.Errorf("failed to set archive mode: %w", err)
+	}
+	keep = true
+	return tmpPath, nil
+}
+
+func publishStagedImageTarAt(stagedPath, dstPath string) error {
+	if filepath.Dir(stagedPath) != filepath.Dir(dstPath) {
+		return fmt.Errorf("staged archive must share destination directory")
+	}
+	if err := os.Rename(stagedPath, dstPath); err != nil {
+		return fmt.Errorf("failed to publish archive: %w", err)
+	}
+	return nil
+}
+
+func saveImageTarAt(srcPath, dstPath string) error {
+	stagedPath, err := stageImageTarAt(srcPath, filepath.Dir(dstPath))
+	if err != nil {
+		return err
+	}
+	defer os.Remove(stagedPath)
+	return publishStagedImageTarAt(stagedPath, dstPath)
+}
+
+// StageImageTar performs the only large/fallible copy before an update stops
+// the installed app or imports a replacement under its image reference.
+func StageImageTar(appID, srcPath string) (string, error) {
+	stagedPath, err := stageImageTarAt(srcPath, SavedImagesDir)
+	if err != nil {
+		return "", fmt.Errorf("stage recovery archive for %s: %w", appID, err)
+	}
+	return stagedPath, nil
+}
+
+// PublishStagedImageTar commits a fully synced same-directory archive with a
+// single rename; no large copy remains after the running app is stopped.
+func PublishStagedImageTar(appID, stagedPath string) error {
+	if err := publishStagedImageTarAt(stagedPath, SavedImageTarPath(appID)); err != nil {
+		return fmt.Errorf("publish recovery archive for %s: %w", appID, err)
+	}
+	logger.Info("Published staged image recovery archive: %s", SavedImageTarPath(appID))
+	return nil
+}
+
+func DiscardStagedImageTar(stagedPath string) {
+	if stagedPath != "" {
+		_ = os.Remove(stagedPath)
+	}
+}
+
+// SaveImageTar atomically replaces the persistent recovery archive. A failed
+// update therefore cannot truncate the archive owned by the installed app.
+func SaveImageTar(appID, srcPath string) error {
+	dstPath := SavedImageTarPath(appID)
+	if err := saveImageTarAt(srcPath, dstPath); err != nil {
+		return err
 	}
 
 	logger.Info("Saved image tar for recovery: %s -> %s", srcPath, dstPath)
 	return nil
+}
+
+// RemoveSavedImageTar invalidates local recovery when an install commits an
+// image obtained from another source. Keeping the old archive would allow a
+// later metadata repair to run an old image under the new reference.
+func removeSavedImageTarAt(path string) error {
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("failed to remove stale recovery archive %s: %w", path, err)
+	}
+	return nil
+}
+
+func RemoveSavedImageTar(appID string) error {
+	if err := removeSavedImageTarAt(SavedImageTarPath(appID)); err != nil {
+		return err
+	}
+	// Drop the digest sidecar with the archive so a later archive never
+	// inherits a binding recorded for different content.
+	return removeSavedImageTarAt(SavedImageDigestsPath(appID))
 }
 
 // RepairResult describes the outcome of snapshot repair for one image.
@@ -463,8 +570,7 @@ func (c *Client) nukeMetadataDB() {
 
 // reimportAllImages re-imports images from saved tar files in /data/apps/images/
 func (c *Client) reimportAllImages(ctx context.Context) ([]RepairResult, error) {
-	imagesDir := "/data/apps/images"
-	entries, err := os.ReadDir(imagesDir)
+	entries, err := os.ReadDir(SavedImagesDir)
 	if err != nil {
 		return nil, fmt.Errorf("no saved image tar files found: %w", err)
 	}
@@ -474,7 +580,7 @@ func (c *Client) reimportAllImages(ctx context.Context) ([]RepairResult, error) 
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".tar") {
 			continue
 		}
-		tarPath := filepath.Join(imagesDir, e.Name())
+		tarPath := filepath.Join(SavedImagesDir, e.Name())
 		appID := strings.TrimSuffix(e.Name(), ".tar")
 
 		logger.Info("[SELF-HEAL] Re-importing image from %s", tarPath)
@@ -884,9 +990,63 @@ func (c *Client) StartContainer(ctx context.Context, container containerd.Contai
 	return task, nil
 }
 
-// StopContainer stops a container task gracefully
+// Force-kill budgets for StopContainer. The force-kill phase runs on an
+// independent context so that a cancelled or expired caller context can never
+// prevent the kill. Callers sizing their own stop deadlines should budget for
+// graceful timeout + KillPhaseBudget in the worst case.
+const (
+	// KillOpTimeout bounds each individual containerd call (Kill/Delete) in
+	// the force-kill phase.
+	KillOpTimeout = stopbudget.KillOpTimeout
+	// SigkillExitWait is how long a task is given to exit after SIGKILL
+	// before deletion is escalated to WithProcessKill.
+	SigkillExitWait = stopbudget.SigkillExitWait
+	// KillPhaseBudget is the worst-case duration of the force-kill phase.
+	KillPhaseBudget = stopbudget.KillPhaseBudget
+)
+
+// killOpContext returns a fresh context for force-kill operations. It is
+// deliberately not derived from the caller's context: the force-kill phase
+// must complete exactly when the caller has already timed out.
+func (c *Client) killOpContext() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(
+		namespaces.WithNamespace(context.Background(), c.namespace),
+		KillOpTimeout,
+	)
+}
+
+// stopTask is the subset of containerd.Task used by the stop state machine.
+// Keeping the state machine behind this narrow seam lets its timeout and
+// escalation behavior be tested without a live containerd daemon.
+type stopTask interface {
+	ID() string
+	Wait(context.Context) (<-chan containerd.ExitStatus, error)
+	Kill(context.Context, syscall.Signal, ...containerd.KillOpts) error
+	Delete(context.Context, ...containerd.ProcessDeleteOpts) (*containerd.ExitStatus, error)
+}
+
+// StopContainer stops a container task in two phases.
+//
+// Graceful phase: SIGTERM is delivered to every process in the container
+// (WithKillAll) and the task is given `timeout` to exit on its own.
+//
+// Force-kill phase: SIGKILL is sent to the whole container on an independent
+// context, the exit is verified, and — if the task still has not exited —
+// task.Delete with WithProcessKill makes the shim kill whatever is left as
+// part of deletion.
+//
+// A nil return means the task is gone from containerd. A non-nil return means
+// the task could not be proven stopped; callers must not report success.
 func (c *Client) StopContainer(ctx context.Context, task containerd.Task, timeout time.Duration) error {
+	return c.stopContainer(ctx, task, timeout)
+}
+
+func (c *Client) stopContainer(ctx context.Context, task stopTask, timeout time.Duration) error {
 	ctx = namespaces.WithNamespace(ctx, c.namespace)
+
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
 
 	// Get exit channel first (before sending signal)
 	// This must be called before Kill() to properly wait for exit
@@ -894,55 +1054,82 @@ func (c *Client) StopContainer(ctx context.Context, task containerd.Task, timeou
 	if err != nil {
 		// Task might already be deleted or in invalid state
 		logger.Warn("Failed to get exit channel: %v, attempting force kill and delete", err)
-		if killErr := task.Kill(ctx, syscall.SIGKILL); killErr != nil {
+		killCtx, killCancel := c.killOpContext()
+		if killErr := task.Kill(killCtx, syscall.SIGKILL, containerd.WithKillAll); killErr != nil && !errdefs.IsNotFound(killErr) {
 			logger.Warn("Failed to send SIGKILL: %v", killErr)
 		}
+		killCancel()
 		// Try to delete task anyway
-		if _, delErr := task.Delete(ctx, containerd.WithProcessKill); delErr != nil {
+		delCtx, delCancel := c.killOpContext()
+		defer delCancel()
+		if _, delErr := task.Delete(delCtx, containerd.WithProcessKill); delErr != nil && !errdefs.IsNotFound(delErr) {
 			return fmt.Errorf("failed to delete task: %w", delErr)
 		}
 		return nil
 	}
 
-	// Send SIGTERM
-	if err := task.Kill(ctx, syscall.SIGTERM); err != nil {
-		logger.Warn("Failed to send SIGTERM: %v, sending SIGKILL", err)
-		if killErr := task.Kill(ctx, syscall.SIGKILL); killErr != nil {
-			return fmt.Errorf("failed to kill task: %w", killErr)
-		}
+	// Graceful phase: signal every process in the container, then wait.
+	if killErr := task.Kill(ctx, syscall.SIGTERM, containerd.WithKillAll); killErr != nil && !errdefs.IsNotFound(killErr) {
+		// Not fatal: the task may already be exiting, and the phases below
+		// still drive it to a verified stop.
+		logger.Warn("Failed to send SIGTERM: %v, continuing", killErr)
 	}
 
-	// Wait for exit with timeout
-	waitCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
+	graceTimer := time.NewTimer(timeout)
+	defer graceTimer.Stop()
 
+	exited := false
+	waitBroken := false
 	select {
-	case <-waitCtx.Done():
-		// Timeout, send SIGKILL
-		logger.Warn("Task did not exit within timeout (%v), sending SIGKILL", timeout)
-		if err := task.Kill(ctx, syscall.SIGKILL); err != nil {
-			return fmt.Errorf("failed to kill task: %w", err)
-		}
-		// Wait for kill (with another timeout)
-		killCtx, killCancel := context.WithTimeout(ctx, 5*time.Second)
-		defer killCancel()
-		select {
-		case exitStatus := <-exitStatusC:
-			// Process exited after SIGKILL
-			logger.Info("Task exited after SIGKILL with status: %v", exitStatus)
-		case <-killCtx.Done():
-			logger.Warn("Task did not exit after SIGKILL, forcing delete")
-		}
 	case exitStatus := <-exitStatusC:
-		// Process exited normally
-		logger.Info("Task exited gracefully with status: %v", exitStatus)
+		if waitErr := exitStatus.Error(); waitErr != nil {
+			// The wait itself failed (e.g. the task vanished): fall through
+			// to the force-kill phase, which tolerates already-gone tasks.
+			waitBroken = true
+			logger.Warn("Task wait failed: %v, continuing with force kill", waitErr)
+		} else {
+			exited = true
+			logger.Info("Task exited gracefully with status: %v", exitStatus)
+		}
+	case <-graceTimer.C:
+		logger.Warn("Task did not exit within timeout (%v), sending SIGKILL", timeout)
+	case <-ctx.Done():
+		// The caller gave up on the graceful window; the force-kill phase
+		// below still guarantees the task is stopped.
+		logger.Warn("Stop context done before graceful exit (%v), sending SIGKILL", ctx.Err())
 	}
 
-	// Delete task (this removes the task from containerd and updates its state)
-	// IMPORTANT: task.Delete() must be called to actually remove the task
-	// Otherwise task.Status() may still show "running" even though process is dead
-	if _, err := task.Delete(ctx); err != nil {
-		return fmt.Errorf("failed to delete task: %w", err)
+	// Force-kill phase: runs on a context independent of the caller's so a
+	// caller timeout cannot leave the task running.
+	if !exited {
+		killCtx, killCancel := c.killOpContext()
+		defer killCancel()
+		if killErr := task.Kill(killCtx, syscall.SIGKILL, containerd.WithKillAll); killErr != nil && !errdefs.IsNotFound(killErr) {
+			// WithProcessKill deletion below is the remaining enforcement path.
+			logger.Warn("Failed to send SIGKILL: %v, relying on WithProcessKill delete", killErr)
+		}
+
+		if !waitBroken {
+			exitTimer := time.NewTimer(SigkillExitWait)
+			defer exitTimer.Stop()
+			select {
+			case exitStatus := <-exitStatusC:
+				logger.Info("Task exited after SIGKILL with status: %v", exitStatus)
+			case <-exitTimer.C:
+				logger.Warn("Task did not exit after SIGKILL, escalating to WithProcessKill delete")
+			}
+		}
+	}
+
+	// Delete the task so containerd stops tracking it; without this,
+	// task.Status() may still report "running" for a dead process.
+	// WithProcessKill makes the shim kill any process that is somehow still
+	// alive as part of deletion. A fresh context is used because the caller's
+	// may already be expired.
+	delCtx, delCancel := c.killOpContext()
+	defer delCancel()
+	if _, delErr := task.Delete(delCtx, containerd.WithProcessKill); delErr != nil && !errdefs.IsNotFound(delErr) {
+		return fmt.Errorf("task did not stop: force delete failed: %w", delErr)
 	}
 
 	logger.Info("Container stopped and task deleted: task=%s", task.ID())

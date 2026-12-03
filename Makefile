@@ -3,8 +3,9 @@
 .PHONY: all build-go build-native build-web build-ci clean distclean test test-unit test-basic test-smoke test-verify verify test-integration proto \
   proto-inference proto-device proto-event proto-camera proto-app proto-lens proto-discovery \
   hal-v2 platform ai-runtime device-control event-bus app-manager platform-api \
-  device-discovery os-updater onvif-device camera-daemon web aipc-cli tools mcu-firmware pack pack-release \
-  ensure-mcu-toolchain docker-pack-release _pack-stage _pack-internal fmt lint help
+  device-discovery os-updater onvif-device camera-daemon web aipc-cli tools mcu-firmware pack pack-release models \
+  ensure-mcu-toolchain docker-pack-release _pack-stage _pack-internal fmt lint help \
+  postprocess-schema postprocess-schema-check
 
 -include Makefile.local
 
@@ -18,10 +19,30 @@ SDK_PATH ?= $(or $(HAILO_SDK_PATH),/opt/hailo-sdk)
 DOCKER_RELEASE_IMAGE ?= camthink/ne503-dev:v1.0
 DOCKER_RELEASE_WORKDIR ?= /ne503
 DOCKER_RELEASE_SDK_PATH ?= /opt/hailo-sdk
+# Optional external SDK for docker-pack-release: host directory of an
+# extracted Poky SDK, mounted over the image's baked-in SDK. The poky
+# installer bakes its install-time absolute path into every toolchain
+# binary (PT_INTERP/RPATH) and into environment-setup-*; when that prefix
+# differs from the in-container mount point we bind the same directory at
+# both paths so the loader resolves either one. Uses --mount (not -v):
+# a missing host path is a hard error instead of a silently created empty
+# directory shadowing the baked-in SDK.
+DOCKER_RELEASE_SDK_HOST_DIR ?=
+ifeq ($(strip $(DOCKER_RELEASE_SDK_HOST_DIR)),)
+DOCKER_RELEASE_SDK_MOUNT :=
+else
+DOCKER_RELEASE_SDK_PREFIX := $(shell sed -n 's/^export OECORE_NATIVE_SYSROOT="\([^"]*\)\/sysroots\/x86_64-pokysdk-linux"/\1/p' $(DOCKER_RELEASE_SDK_HOST_DIR)/environment-setup-*-poky-linux 2>/dev/null)
+DOCKER_RELEASE_SDK_MOUNT := --mount type=bind,source=$(DOCKER_RELEASE_SDK_HOST_DIR),target=$(DOCKER_RELEASE_SDK_PATH),readonly
+ifneq ($(strip $(DOCKER_RELEASE_SDK_PREFIX)),)
+ifneq ($(DOCKER_RELEASE_SDK_PREFIX),$(DOCKER_RELEASE_SDK_PATH))
+DOCKER_RELEASE_SDK_MOUNT += --mount type=bind,source=$(DOCKER_RELEASE_SDK_HOST_DIR),target=$(DOCKER_RELEASE_SDK_PREFIX),readonly
+endif
+endif
+endif
 DOCKER_RELEASE_NODE_VERSION ?= 24.18.0
 DOCKER_RELEASE_PNPM_VERSION ?= 10.34.5
 DOCKER_PULL ?= 1
-AIPC_OS_VERSION ?= 1.12.0
+AIPC_OS_VERSION ?= 1.13.0
 AIPC_MIN_OS_VERSION ?= $(AIPC_OS_VERSION)
 AIPC_MAX_OS_VERSION ?= $(AIPC_OS_VERSION)
 # Backward-compatible single-schema default. Release callers that support a
@@ -36,6 +57,7 @@ AIPC_PRODUCT ?= ne503
 # camera-daemon fail-fasts on any other value, so validate here too.
 LENS_PRODUCT ?= af0832
 SKIP_STAGE_TARBALL ?= 0
+MODELS_REQUIRED ?= 1
 AIPC_NGINX_DIR ?= deploy/nginx
 AIPC_NGINX_RUNTIME_ENABLED ?= $(if $(filter hailo15,$(HAL_PLATFORM)),1,0)
 AIPC_NGINX_RUNTIME_REQUIRED ?= $(if $(filter hailo15,$(HAL_PLATFORM)),1,0)
@@ -100,6 +122,18 @@ proto: proto-inference proto-device proto-event proto-camera proto-app proto-len
 ifeq ($(HAL_PLATFORM),hailo15)
 	@if [ -n "$(SDK_PATH)" ]; then ./scripts/generate_proto_arm.sh --sdk-path "$(SDK_PATH)"; fi
 endif
+
+# OPT-IN: populate the repo-root models/ tree with the optional showcase
+# set from the Hailo model zoo. pack-release stages whatever is in models/,
+# so running this before packing adds the optional models to the bundle;
+# without it a bundle carries only the four committed DPM-critical files.
+# GenAI (~3GB) stays behind WITH_GENAI=1.
+models:
+	@WITH_GENAI=0 bash scripts/download_models.sh --dest models
+	@if [ "$(WITH_GENAI)" = "1" ]; then \
+		bash scripts/download_models.sh --with-genai --dest models || exit 1; \
+	fi
+	@echo "models tree ready under ./models (see make pack-release)"
 
 proto-inference:
 	cd platform/ai-runtime/proto && $(PROTOC_GO) inference.proto
@@ -238,15 +272,22 @@ tools:
 docker-pack-release:
 	@echo "==> Building Hailo-15 release package in Docker"
 	@echo "    image: $(DOCKER_RELEASE_IMAGE)"
+	@if [ -n "$(strip $(DOCKER_RELEASE_SDK_HOST_DIR))" ] && [ ! -d "$(DOCKER_RELEASE_SDK_HOST_DIR)" ]; then \
+		echo "ERROR: DOCKER_RELEASE_SDK_HOST_DIR $(DOCKER_RELEASE_SDK_HOST_DIR) does not exist on this machine."; \
+		echo "       The poky SDK must be extracted on this runner first; refusing to build with the image's baked-in SDK shadowed by an empty bind."; \
+		exit 1; \
+	fi
 	@if [ "$(DOCKER_PULL)" = "1" ]; then docker pull "$(DOCKER_RELEASE_IMAGE)"; fi
 	docker run --rm -t \
 		--entrypoint /bin/bash \
 		--user root \
 		-v "$(CURDIR):$(DOCKER_RELEASE_WORKDIR)" \
+		$(DOCKER_RELEASE_SDK_MOUNT) \
 		-w "$(DOCKER_RELEASE_WORKDIR)" \
 		-e SDK_PATH="$(DOCKER_RELEASE_SDK_PATH)" \
 		-e HAILO_SDK_PATH="$(DOCKER_RELEASE_SDK_PATH)" \
 		-e BUILD_MCU_FW="$(BUILD_MCU_FW)" \
+		-e MODELS_REQUIRED="$(MODELS_REQUIRED)" \
 		-e AIPC_MACHINE="$(AIPC_MACHINE)" \
 		-e AIPC_PRODUCT="$(AIPC_PRODUCT)" \
 		-e AIPC_MIN_OS_VERSION="$(AIPC_MIN_OS_VERSION)" \
@@ -286,7 +327,7 @@ docker-pack-release:
 			corepack prepare "pnpm@$$DOCKER_RELEASE_PNPM_VERSION" --activate; \
 			pnpm -v; \
 			make pack-release SDK_PATH="$$SDK_PATH" HAILO_SDK_PATH="$$HAILO_SDK_PATH" \
-				VERSION="$(VERSION)" BUILD_MCU_FW="$$BUILD_MCU_FW" LENS_PRODUCT="$(LENS_PRODUCT)" \
+				VERSION="$(VERSION)" BUILD_MCU_FW="$$BUILD_MCU_FW" MODELS_REQUIRED="$$MODELS_REQUIRED" LENS_PRODUCT="$(LENS_PRODUCT)" \
 				AIPC_MACHINE="$$AIPC_MACHINE" AIPC_PRODUCT="$$AIPC_PRODUCT" \
 				AIPC_MIN_OS_VERSION="$$AIPC_MIN_OS_VERSION" AIPC_MAX_OS_VERSION="$$AIPC_MAX_OS_VERSION" \
 				AIPC_SUPPORTED_DATA_SCHEMAS="$$AIPC_SUPPORTED_DATA_SCHEMAS" \
@@ -380,7 +421,7 @@ _pack-stage:
 		echo "       Run 'make all' before packaging."; \
 		exit 1; \
 	fi
-	@for helper in scripts/aipc-install-current-root.sh scripts/aipc-compat-check.sh scripts/aipc-configure-platform-api-gateway.py systemd/aipc-platform.target; do \
+	@for helper in scripts/aipc-install-current-root.sh scripts/aipc-compat-check.sh scripts/aipc-configure-platform-api-gateway.py scripts/download_models.sh scripts/core-models.md5 systemd/aipc-platform.target; do \
 		if [ ! -f "$$helper" ]; then \
 			echo "ERROR: missing required release helper $$helper"; \
 			exit 1; \
@@ -390,7 +431,10 @@ _pack-stage:
 		echo "ERROR: LENS_PRODUCT must be af0832 or fg2009 (got '$(LENS_PRODUCT)')"; \
 		exit 1; \
 	fi
-	@rm -rf "$(STAGE_DIR)" "$(TARBALL)"
+	@if [ "$(MODELS_REQUIRED)" != "0" ]; then \
+		bash scripts/download_models.sh --verify-core --dest models; \
+	fi
+	@rm -rf "$(STAGE_DIR)" "$(TARBALL)" "$(TARBALL).sha256"
 	@mkdir -p "$(STAGE_DIR)/opt/aipc/bin" \
 		"$(STAGE_DIR)/opt/aipc/libexec" \
 		"$(STAGE_DIR)/opt/aipc/lib/hal" \
@@ -420,6 +464,7 @@ _pack-stage:
 	@cp -f configs/platform-api.yaml "$(STAGE_DIR)/opt/aipc/etc/" 2>/dev/null || true
 	@cp -f configs/platform/discovery.yaml "$(STAGE_DIR)/opt/aipc/etc/" 2>/dev/null || true
 	@cp -f configs/platform/onvif.yaml "$(STAGE_DIR)/opt/aipc/etc/" 2>/dev/null || true
+	@cp -f configs/platform/cellular-hw.yaml "$(STAGE_DIR)/opt/aipc/etc/" 2>/dev/null || true
 	@printf '%s\n' \
 		'lens:' \
 		'  model: $(LENS_PRODUCT)' > "$(STAGE_DIR)/opt/aipc/etc/product.yaml" \
@@ -463,6 +508,7 @@ _pack-stage:
 	@cp -f scripts/deploy.sh "$(STAGE_DIR)/deploy.sh" 2>/dev/null && chmod +x "$(STAGE_DIR)/deploy.sh" || true
 	@install -m 0755 scripts/aipc-install-current-root.sh "$(STAGE_DIR)/opt/aipc/scripts/aipc-install-current-root.sh"
 	@cp -f scripts/aipc-firstboot.sh "$(STAGE_DIR)/opt/aipc/scripts/aipc-firstboot.sh" 2>/dev/null && chmod +x "$(STAGE_DIR)/opt/aipc/scripts/aipc-firstboot.sh" || true
+	@install -m 0755 scripts/aipc-time-save.sh "$(STAGE_DIR)/opt/aipc/scripts/aipc-time-save.sh"
 	@cp -f scripts/aipc-healthmon.sh "$(STAGE_DIR)/opt/aipc/scripts/aipc-healthmon.sh" 2>/dev/null && chmod +x "$(STAGE_DIR)/opt/aipc/scripts/aipc-healthmon.sh" || true
 	@cp -f scripts/aipc-configure-platform-api-gateway.py "$(STAGE_DIR)/opt/aipc/scripts/aipc-configure-platform-api-gateway.py" 2>/dev/null && chmod +x "$(STAGE_DIR)/opt/aipc/scripts/aipc-configure-platform-api-gateway.py" || true
 	@cp -f scripts/aipc-logrotate.sh "$(STAGE_DIR)/opt/aipc/scripts/aipc-logrotate.sh" 2>/dev/null && chmod +x "$(STAGE_DIR)/opt/aipc/scripts/aipc-logrotate.sh" || true
@@ -492,10 +538,14 @@ _pack-stage:
 	@mkdir -p "$(STAGE_DIR)/opt/aipc/docs" "$(STAGE_DIR)/opt/aipc/share/calibration"
 	@cp -f docs/deployment/baseboard-mcu-rtc-ota.md "$(STAGE_DIR)/opt/aipc/docs/baseboard-mcu-rtc-ota.md" 2>/dev/null || true
 	@cp -f configs/calibration/final_calibration.json "$(STAGE_DIR)/opt/aipc/share/calibration/final_calibration.json" 2>/dev/null && echo "  + imu calibration" || echo "  - imu calibration missing"
-	@cp -f scripts/download_models.sh "$(STAGE_DIR)/opt/aipc/bin/download_models.sh" 2>/dev/null && chmod +x "$(STAGE_DIR)/opt/aipc/bin/download_models.sh" || true
+	@install -m 0755 scripts/download_models.sh "$(STAGE_DIR)/opt/aipc/bin/download_models.sh"
+	@install -m 0644 scripts/core-models.md5 "$(STAGE_DIR)/opt/aipc/bin/core-models.md5"
 	@[ -d web/dist ] && cp -r web/dist/* "$(STAGE_DIR)/opt/aipc/web/" && echo "  + web console" || true
 	@cp -f platform/platform-api/swagger-ui/* "$(STAGE_DIR)/opt/aipc/swagger-ui/" 2>/dev/null || true
 	@cp -f docs/api/swagger.yaml "$(STAGE_DIR)/opt/aipc/etc/swagger.yaml" 2>/dev/null || true
+	@# Core models were verified before staging. Packaging never repairs or
+	@# downloads them, and checks the copied files again before creating a tarball.
+	@# Optional showcase models remain opt-in via `make models`.
 	@staged_models=0; \
 	for cat in detection classification segmentation keypoint clip depth ocr genai; do \
 		mkdir -p "$(STAGE_DIR)/opt/aipc/models/$$cat"; \
@@ -507,6 +557,12 @@ _pack-stage:
 		done; \
 	done; \
 	[ "$$staged_models" -eq 1 ] || echo "  - models/ source tree absent; device must run download_models.sh"
+	@# Verify the packaged script/manifest as well as all four copied core files.
+	@# MODELS_REQUIRED=0 remains an explicit opt-out for development slim bundles.
+	@if [ "$(MODELS_REQUIRED)" != "0" ]; then \
+		bash "$(STAGE_DIR)/opt/aipc/bin/download_models.sh" --verify-core \
+			--dest "$(STAGE_DIR)/opt/aipc/models"; \
+	fi
 	@printf '%s\n' \
 		"version=$(VERSION)" \
 		"build_date=$$(date +%Y%m%d-%H%M%S)" \
@@ -522,11 +578,13 @@ _pack-stage:
 		'  "supported_data_schema": [$(AIPC_SUPPORTED_DATA_SCHEMAS)],' \
 		'  "target_data_schema": $(AIPC_TARGET_DATA_SCHEMA)' \
 		'}' > "$(STAGE_DIR)/opt/aipc/app-manifest.json"
-	@if [ "$(SKIP_STAGE_TARBALL)" != "1" ]; then \
+	@set -e; if [ "$(SKIP_STAGE_TARBALL)" != "1" ]; then \
 		mkdir -p "$(RELEASE_DIR)"; \
 		tar czf "$(TARBALL)" -C "$(RELEASE_DIR)" "$(PKG_NAME)"; \
+		(cd "$(RELEASE_DIR)" && sha256sum "$(notdir $(TARBALL))" > "$(notdir $(TARBALL)).sha256"); \
 		echo "=== Release Package Ready ==="; \
 		echo "  File: $(TARBALL)"; \
+		echo "  SHA256: $(TARBALL).sha256"; \
 		echo "  Size: $$(du -h "$(TARBALL)" | cut -f1)"; \
 	fi
 
@@ -550,8 +608,10 @@ _pack-internal: _pack-stage
 	fi
 	@mkdir -p "$(RELEASE_DIR)"
 	tar czf "$(TARBALL)" -C "$(RELEASE_DIR)" "$(PKG_NAME)"
+	@cd "$(RELEASE_DIR)" && sha256sum "$(notdir $(TARBALL))" > "$(notdir $(TARBALL)).sha256"
 	@echo "=== Release Package Ready ==="
 	@echo "  File: $(TARBALL)"
+	@echo "  SHA256: $(TARBALL).sha256"
 	@echo "  Size: $$(du -h "$(TARBALL)" | cut -f1)"
 
 test: test-unit
@@ -561,6 +621,18 @@ test-unit: proto
 
 test-basic:
 	./scripts/run_basic_tests.sh
+
+# Regenerate the checked-in postprocess schema artifacts (JSON + C++ header)
+# from the single-source registry in platform/postprocess.
+postprocess-schema:
+	$(GO) generate ./platform/postprocess
+
+# CI/local guard: fail when the checked-in artifacts no longer match the
+# registry (hand edit, or a registry change committed without regenerating).
+# -check renders in memory and byte-compares — it never writes, so it cannot
+# flag a legitimate uncommitted regen as drift nor restore-discard it.
+postprocess-schema-check:
+	$(GO) run ./platform/postprocess/gen -check
 
 test-smoke:
 	./scripts/test_all.sh

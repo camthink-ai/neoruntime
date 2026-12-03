@@ -1,6 +1,7 @@
 // @refresh reset
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { AlertTriangle } from 'lucide-react';
 import { VideoStreamPlayer } from '@/lib/videoStream/player';
 import Player from '@/components/player/player';
 import { getItem } from '@/utils/storage';
@@ -13,7 +14,7 @@ import PrivacyMaskOverlayLayer from './components/PrivacyMaskOverlayLayer';
 import { useOsdConfig, type StreamName } from './hooks/useOsdConfig';
 import { usePrivacyMaskConfig } from './hooks/usePrivacyMaskConfig';
 import { useMediaStatus } from '@/hooks/useMediaStatus';
-import { useStreamFallback } from '@/hooks/useStreamFallback';
+import { isHevcSupported } from '@/lib/videoStream/hevcSupport';
 import { useCapabilities } from '@/hooks/useDeviceControl';
 
 type TabKey = 'imaging' | 'image' | 'overlay';
@@ -22,7 +23,6 @@ export default function Image() {
   const { t } = useTranslation();
   const [activeTab, setActiveTab] = useState<TabKey>('image');
   const [activeStream, setActiveStream] = useState<StreamName>('main');
-
   const { data: caps } = useCapabilities();
   const { data: mediaStatus } = useMediaStatus();
 
@@ -46,16 +46,28 @@ export default function Image() {
     width: number;
     height: number;
   } | null>(null);
-  const { effectiveStreamId, effectiveStreamInfo, codecNotice } =    useStreamFallback({
-      streams,
-      activeStream,
-    });
-  const frameWidth = playbackFrameSize?.width ?? effectiveStreamInfo?.width;
-  const frameHeight = playbackFrameSize?.height ?? effectiveStreamInfo?.height;
+  const activeStreamInfo = streams.find(stream => stream.stream_id === activeStream);
+  const codec = activeStreamInfo?.codec?.toLowerCase();
+  const hevcSupported = useMemo(() => isHevcSupported(), []);
+  const [codecMismatch, setCodecMismatch] = useState(false);
+  const unsupportedPreview = codec === 'h265' && (!hevcSupported || codecMismatch);
+  const frameWidth = playbackFrameSize?.width ?? activeStreamInfo?.width;
+  const frameHeight = playbackFrameSize?.height ?? activeStreamInfo?.height;
 
   useEffect(() => {
     setPlaybackFrameSize(null);
-  }, [effectiveStreamId]);
+    setCodecMismatch(false);
+  }, [activeStream, codec]);
+
+  useEffect(() => {
+    const handleError = (event: Event) => {
+      if ((event as CustomEvent<{ type?: string }>).detail?.type === 'codec_mismatch') {
+        setCodecMismatch(true);
+      }
+    };
+    window.addEventListener('wv_error', handleError);
+    return () => window.removeEventListener('wv_error', handleError);
+  }, []);
 
   const handleFrameSizeChange = useCallback((size: {
     width: number;
@@ -72,25 +84,10 @@ export default function Image() {
       token = token.substring(7);
     }
     const baseUrl = window.location.origin.replace(/^http/, 'ws');
-    return `${baseUrl}/api/v1/h264/${effectiveStreamId}?token=${encodeURIComponent(token)}`;
+    return `${baseUrl}/api/v1/h264/${activeStream}?token=${encodeURIComponent(token)}`;
   };
 
-  const [currentStreamUrl, setCurrentStreamUrl] = useState<string>(
-    getCurrentStreamUrl()
-  );
-
-  useEffect(() => {
-    setCurrentStreamUrl(getCurrentStreamUrl());
-  }, [effectiveStreamId]);
-
-  const noticeText = codecNotice
-    ? t(
-        `sys.monitoring.${codecNotice}`,
-        codecNotice === 'hevc_unsupported_fallback'
-          ? '当前浏览器不支持 H.265 解码，已切换为 H.264 播放'
-          : '当前浏览器不支持 H.265 解码，且无可用 H.264 码流'
-      )
-    : null;
+  const currentStreamUrl = getCurrentStreamUrl();
 
   const handleStreamChange = (streamId: string) => {
     if (streamId === 'main' || streamId === 'sub' || streamId === 'third') {
@@ -108,11 +105,6 @@ export default function Image() {
     <div className="flex h-full w-full flex-col overflow-hidden bg-background md:flex-row">
       {/* Main Content Area — player persists across tab switches */}
       <div className="flex w-full shrink-0 flex-col items-center justify-center px-3 pt-2 pb-1 md:h-full md:min-h-0 md:flex-1 md:shrink md:px-4 md:pb-4">
-        {noticeText && (
-          <div className="w-full pb-1 text-[11px] leading-tight text-muted-foreground/70">
-            {noticeText}
-          </div>
-        )}
         <div
           className="relative aspect-video w-full max-w-full overflow-hidden rounded-xl bg-black md:max-w-none md:rounded-2xl"
           onPointerDown={() => {
@@ -123,6 +115,12 @@ export default function Image() {
             privacy.setActiveRegion(null);
           }}
         >
+          {unsupportedPreview ? (
+            <div className="flex h-full items-center justify-center gap-2 px-6 text-center text-sm text-white" role="status">
+              <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
+              <span>{t('sys.monitoring.hevc_preview_unsupported', '当前浏览器不支持 H.265 预览，请切换到支持 H.265 的浏览器')}</span>
+            </div>
+          ) : (
           <Player
             videoUrl={currentStreamUrl}
             videoRendererInstance={playerRef}
@@ -134,9 +132,10 @@ export default function Image() {
             enableAudio={false}
             objectFit="adaptive"
           />
+          )}
           {/* Overlay interaction layers — only on the overlay tab, drawn over
               the same persistent player (WYSIWYG). Off-tab the stream is clean. */}
-          {activeTab === 'overlay' && (
+          {activeTab === 'overlay' && !unsupportedPreview && (
             <>
               <PrivacyMaskOverlayLayer
                 {...privacy}

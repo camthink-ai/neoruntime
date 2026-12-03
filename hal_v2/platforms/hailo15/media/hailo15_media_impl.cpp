@@ -483,6 +483,51 @@ bool encoder_input_layout_changed(const config_profile_t &previous_profile,
     return false;
 }
 
+/**
+ * Encoder changes set_override_parameters' in-place path cannot express: it
+ * reports success while the rebuilt encoder keeps the old value.
+ *
+ * Measured on medialib 1.13 (2026-10-13): a ReconfigureEncoder codec flip
+ * h265->h264 took the in-place path (full_reinit_required=0) and the stream
+ * stayed h265 until the next daemon restart — set_override_parameters does not
+ * apply an encoder codec change. Same for GOP on HEVC: the 1.13 HEVC encoder
+ * keys IDR cadence off gop_config.gop_size (an encoder-json field written at
+ * generate time, see apply_encoder_overrides), not rate_control.intra_pic_rate,
+ * so an in-place intra_pic_rate update never reaches a running h265 stream.
+ */
+bool encoder_inplace_ineffective_change(const config_profile_t &previous_profile,
+                                        const config_profile_t &new_profile)
+{
+    auto prev_map = previous_profile.to_encoder_config_map();
+    auto new_map = new_profile.to_encoder_config_map();
+    for (const auto &entry : new_map)
+    {
+        auto pit = prev_map.find(entry.first);
+        if (pit == prev_map.end())
+        {
+            continue;
+        }
+        const hailo_encoder_config_t *prev_h =
+            std::get_if<hailo_encoder_config_t>(&pit->second);
+        const hailo_encoder_config_t *new_h =
+            std::get_if<hailo_encoder_config_t>(&entry.second);
+        if (!prev_h || !new_h)
+        {
+            continue;
+        }
+        if (prev_h->output_stream.codec != new_h->output_stream.codec)
+        {
+            return true;
+        }
+        if (prev_h->output_stream.codec == CODEC_TYPE_HEVC &&
+            prev_h->rate_control.intra_pic_rate != new_h->rate_control.intra_pic_rate)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 int connect_encoders(Hailo15MediaPriv *p);
 int connect_frontend(Hailo15MediaPriv *p);
 void disconnect_ml_bridge_callbacks(Hailo15MediaPriv *p);
@@ -1394,18 +1439,31 @@ int connect_encoders(Hailo15MediaPriv *p)
                 {
                     return;
                 }
-                const size_t packet_index = ++p->enc_pkt_count[eid];
+                /* Atomic packet counter — the old ++p->enc_pkt_count[eid] on a
+                 * std::map raced concurrent encoder streaming threads
+                 * (operator[] structural insert is UB under contention; same
+                 * class as the old feed_err_count, audit H3).
+                 * Process-wide (shared by all encoder streams), NOT per-stream:
+                 * the rate-limit reads below therefore fire only for the
+                 * first few packets process-wide, not per stream. Acceptable
+                 * for diagnostics — the per-stream data the old map carried
+                 * was never consumed downstream. */
+                static std::atomic<uint64_t> s_enc_pkt_counter{0};
+                const uint64_t packet_index = s_enc_pkt_counter.fetch_add(1, std::memory_order_relaxed) + 1;
+                (void)packet_index;
                 (void)buf->sync_start();
                 HalCodecFrameCallback cb = nullptr;
                 void *cb_ud = nullptr;
                 HalCodecContext *cctx = nullptr;
                 HalPacketType pt = HAL_PACKET_TYPE_H264;
                 uint64_t seq = 0;
+                bool counted = false;
                 {
                     /* Never hold priv->mutex across MediaLibrary calls or user callbacks: both may re-enter HAL. */
                     std::lock_guard<std::recursive_mutex> lock(p->mutex);
                     p->packet_seq++;
                     seq = p->packet_seq;
+                    ++p->packets_out_by_stream[eid];
                     const auto cb_it = p->codec_packet_subscribers.find(eid);
                     if (cb_it != p->codec_packet_subscribers.end())
                     {
@@ -1418,10 +1476,25 @@ int connect_encoders(Hailo15MediaPriv *p)
                         cctx = cc_it->second;
                         pt = cctx ? cctx->config.packet_type : pt;
                     }
+                    if (cb)
+                    {
+                        /* Register in-flight INSIDE the same critical section
+                         * that copied the subscriber: incrementing after
+                         * releasing p->mutex left a window where unsubscribe()
+                         * erased the entry, observed the count at zero and
+                         * returned — while the copied callback still ran.
+                         * Counted per eid so an actively-producing sibling
+                         * stream cannot delay or time out this stream's
+                         * unsubscribe. */
+                        std::lock_guard<std::mutex> in_flight_lk(p->packet_cb_mu);
+                        ++p->packet_cb_in_flight[eid];
+                        counted = true;
+                    }
                 }
-                if (!cb)
+                if (!counted)
                 {
-                    if (p->enc_pkt_count[eid] <= 5)
+                    /* Rate-limit via the atomic counter (old map read raced too). */
+                    if (s_enc_pkt_counter.load(std::memory_order_relaxed) <= 5)
                     {
                         HAL_LOG_WARNING("hailo15_media: encoder output for '%s' has no packet subscriber, dropping",
                                         eid.c_str());
@@ -1440,6 +1513,18 @@ int connect_encoders(Hailo15MediaPriv *p)
                 pkt.sequence = static_cast<uint32_t>(seq);
                 cb(cctx, &pkt, cb_ud);
                 (void)buf->sync_end();
+                {
+                    /* Paired with the increment taken inside the p->mutex
+                     * critical section above; the per-eid entry is dropped at
+                     * zero so the map stays bounded by live dispatches. */
+                    std::lock_guard<std::mutex> in_flight_lk(p->packet_cb_mu);
+                    const auto it = p->packet_cb_in_flight.find(eid);
+                    if (it != p->packet_cb_in_flight.end() && --it->second <= 0)
+                    {
+                        p->packet_cb_in_flight.erase(it);
+                        p->packet_cb_cv.notify_all();
+                    }
+                }
             });
         if (s != MEDIA_LIBRARY_SUCCESS)
         {
@@ -1607,6 +1692,27 @@ static void apply_encoder_overrides(std::string &config_json, const char *overri
                     uint32_t cur_ipr = he["rate_control"].value("intra_pic_rate", 0u);
                     if (cur_ipr != so.gop) gop_changed = true;
                 }
+                /* The 1.13 HEVC encoder keys IDR cadence off gop_config.gop_size,
+                 * not intra_pic_rate (measured: gop_size=2 + intra_pic_rate=60
+                 * produced an IDR every 2nd frame on h265 while h264 with the same
+                 * file was normal). Treat a gop_size mismatch on an HEVC stream as
+                 * a gop change too, or the IDR storm survives an intra-only match.
+                 * An out-of-range (>8) gop_size on an h264 stream (left behind by
+                 * an HEVC phase of this same file) must also trigger patching so
+                 * it gets normalized back into the valid Hantro range below. */
+                if (he.contains("gop_config")) {
+                    std::string cur_codec;
+                    if (he.contains("config") && he["config"].contains("output_stream"))
+                        cur_codec = he["config"]["output_stream"].value("codec", std::string());
+                    std::string exp_codec = codec_to_enum(so.codec);
+                    const std::string &eff_codec = !exp_codec.empty() ? exp_codec : cur_codec;
+                    uint32_t cur_gs = he["gop_config"].value("gop_size", 0u);
+                    if (eff_codec == "CODEC_TYPE_HEVC" && cur_gs != std::min(so.gop, 8u))
+                        gop_changed = true;
+                    else if (eff_codec != "CODEC_TYPE_HEVC" &&
+                             cur_gs != (so.gop <= 8u ? so.gop : 1u))
+                        gop_changed = true;
+                }
             }
 
             if (!dim_changed && !codec_changed && !bitrate_changed && !gop_changed) continue;
@@ -1631,6 +1737,30 @@ static void apply_encoder_overrides(std::string &config_json, const char *overri
                 }
                 if (gop_changed) {
                     he["rate_control"]["intra_pic_rate"] = so.gop;
+                    /* HEVC follows gop_size for IDR cadence — patch it alongside
+                     * intra_pic_rate. The 1.13 encoder rejects gop_size > 8
+                     * outright (init_gop_config failure → encoder cannot start,
+                     * stream death, measured with 16/30/60), so clamp to 8 and
+                     * keep long-GOP HEVC functional at the lib's max. h264
+                     * (Hantro) keeps gop_size as the B-frame structure (valid
+                     * 1-8) and must not take an IDR interval here; normalize an
+                     * out-of-range leftover from an HEVC phase of this file. */
+                    std::string eff_codec = he["config"]["output_stream"].value("codec", std::string());
+                    if (eff_codec == "CODEC_TYPE_HEVC") {
+                        if (so.gop > 8u)
+                            HAL_LOG_WARNING("hailo15_media: encoder override gop=%u exceeds HEVC gop_size limit 8, clamped", so.gop);
+                        he["gop_config"]["gop_size"] = std::min(so.gop, 8u);
+                    } else if (he.contains("gop_config")) {
+                        /* h264: gop_size is the output release granularity, not
+                         * the user GOP (that maps to intra_pic_rate). Template
+                         * leftover 2 releases 2 frames per tick (measured 66ms
+                         * inter-packet gaps); 1 restores per-frame release
+                         * (measured 33ms). An explicit small user gop (<=8)
+                         * keeps its value for I-frame-heavy modes. */
+                        uint32_t h264_gs = so.gop <= 8u ? so.gop : 1u;
+                        if (he["gop_config"].value("gop_size", 0u) != h264_gs)
+                            he["gop_config"]["gop_size"] = h264_gs;
+                    }
                 }
             }
 
@@ -1690,15 +1820,30 @@ static void apply_encoder_overrides(std::string &config_json, const char *overri
             /* Apply codec/bitrate/gop from YAML override */
             if (enc_root->contains("hailo_encoder")) {
                 auto &he = (*enc_root)["hailo_encoder"];
+                std::string eff_codec;
                 if (!so.codec.empty()) {
                     std::string codec_enum = codec_to_enum(so.codec);
                     if (!codec_enum.empty())
                         he["config"]["output_stream"]["codec"] = codec_enum;
+                    eff_codec = codec_enum;
                 }
                 if (so.bitrate > 0)
                     he["rate_control"]["bitrate"]["target_bitrate"] = so.bitrate;
-                if (so.gop > 0)
+                if (so.gop > 0) {
                     he["rate_control"]["intra_pic_rate"] = so.gop;
+                    /* HEVC keys IDR cadence off gop_config.gop_size (see Pass 1
+                     * note) — write it or an injected h265 stream inherits the
+                     * template's gop_size and runs an IDR storm. h264 keeps
+                     * gop_size as the 1-8 B-frame structure: HEVC-only write,
+                     * plus normalize any out-of-range template leftover. */
+                    if (eff_codec.empty() && he.contains("config") &&
+                        he["config"].contains("output_stream"))
+                        eff_codec = he["config"]["output_stream"].value("codec", std::string());
+                    if (eff_codec == "CODEC_TYPE_HEVC")
+                        he["gop_config"]["gop_size"] = std::min(so.gop, 8u); /* >8 rejected by lib (init fails) */
+                    else if (he.contains("gop_config"))
+                        he["gop_config"]["gop_size"] = so.gop <= 8u ? so.gop : 1u; /* release granularity: 1 = per-frame */
+                }
             }
 
             if (new_enc.contains("metadata") && new_enc["metadata"].is_object())
@@ -2203,7 +2348,12 @@ static std::string patch_json_stream_layout(const std::string &stored_json,
                                              const config_profile_t &target_profile)
 {
     using json = nlohmann::json;
-    json cfg = json::parse(stored_json);
+    json cfg = json::parse(stored_json, nullptr, false);
+    if (cfg.is_discarded())
+    {
+        HAL_LOG_ERROR("hailo15_media: patch_json_stream_layout: stored config JSON is corrupted");
+        return std::string();
+    }
 
     std::string prof_name;
     if (!target_profile.name.empty())
@@ -2487,6 +2637,17 @@ static std::string patch_json_stream_layout(const std::string &stored_json,
                                             {
                                                 he["rate_control"]["intra_pic_rate"] =
                                                     enc.rate_control.intra_pic_rate;
+                                                /* HEVC keys IDR cadence off gop_config.gop_size
+                                                 * (see apply_encoder_overrides Pass 1 note) — a full
+                                                 * reinit rebuilds the encoder from this json, so an
+                                                 * HEVC stream must carry the gop there or it keeps
+                                                 * the template's gop_size. h264 keeps gop_size as
+                                                 * the 1-8 B-frame structure: HEVC-only write. */
+                                                if (enc.output_stream.codec == CODEC_TYPE_HEVC)
+                                                {
+                                                    he["gop_config"]["gop_size"] =
+                                                        std::min(enc.rate_control.intra_pic_rate, 8u); /* >8 rejected by lib */
+                                                }
                                             }
                                         }
 
@@ -2926,9 +3087,12 @@ static int hailo15_media_init(const HalMediaConfig *config, void **media_ctx_ret
                     uint32_t ow = entry.value("width", 0u);
                     uint32_t oh = entry.value("height", 0u);
                     if (ow == 0 || oh == 0) continue;
-                    priv->encoder_patched_dims[sid] = {ow, oh};
-                    HAL_LOG_INFO("hailo15_media: cached patched encoder dims: '%s' = %ux%u",
+                    HAL_LOG_INFO("hailo15_media: parsed encoder override dims: '%s' = %ux%u",
                                  sid.c_str(), ow, oh);
+                    /* encoder_patched_dims cache removed (audit N8): its only
+                     * reader (patch_config_json_for_rotation) was deleted; the
+                     * overrides are applied directly by apply_encoder_overrides
+                     * and the log line above preserves the diagnostic. */
                 }
             }
         }
@@ -3712,6 +3876,33 @@ static int hailo15_media_get_codec_list(void *media_ctx, void **codec_list, uint
     return HAL_OK;
 }
 
+static int hailo15_media_get_feed_health(void *media_ctx, const char *stream_id, HalFeedHealth *out)
+{
+    auto *priv = hailo15_media_priv_from_hal(media_ctx);
+    if (!priv || !stream_id || !out)
+    {
+        return HAL_ERR_INVALID_ARG;
+    }
+    /* Map structure is written only at frontend-connect time; this read-only
+     * lookup races nothing. */
+    const auto it = priv->feed_health.find(std::string(stream_id));
+    if (it == priv->feed_health.end() || !it->second)
+    {
+        return HAL_ERR_INVALID_ARG;
+    }
+    const Hailo15FeedHealth &fh = *it->second;
+    out->consecutive_failures = fh.consecutive_failures.load(std::memory_order_relaxed);
+    out->total_failures = fh.total_failures.load(std::memory_order_relaxed);
+    out->last_return_code = fh.last_return_code.load(std::memory_order_relaxed);
+    out->failing_since_ms = fh.failing_since_ms.load(std::memory_order_relaxed);
+    out->stalled = fh.stall_alarm_latched.load(std::memory_order_relaxed) ? 1u : 0u;
+    return HAL_OK;
+}
+
+/* Forward declaration: defined after reinit_media_library_on_layout_change(),
+ * which it drives. Registered in HAL_MEDIA_OPS below. */
+static int hailo15_media_force_rebuild(void *media_ctx, const char *reason);
+
 static int hailo15_media_get_codec_names(void *media_ctx, char (*names_out)[HAL_CODEC_NAME_MAX],
                                          uint32_t max_names, uint32_t *count_out)
 {
@@ -4380,265 +4571,43 @@ static bool is_portrait_rotation(rotation_angle_t angle)
 }
 
 /**
- * Swap encoder temp-file dimensions in-place and update the config JSON
- * rotation fields.  This is a direct, simple approach: after
- * apply_encoder_overrides() has written /tmp/encoder_override_{id}.json files,
- * we read each one, swap input_stream width↔height, and write it back.
- * Then we patch the main config JSON's rotation settings and
- * application_input_streams resolutions.
+ * Normalize a W/H pair to LANDSCAPE orientation (W ≥ H), regardless of the
+ * current rotation angle. This is the Pass B convention (see
+ * patch_rotation_in_profile_files): configuration files always store
+ * landscape dimensions; medialib's multi_resize swaps internally for 90/270
+ * rotation at runtime. Storing portrait dims in configs when rotation is
+ * 90/270 causes a double-swap (config portrait + multi_resize swap =
+ * landscape again) and the encoder rejects every buffer — the all-streams
+ * FEED_STALL signature.
+ *
+ * This is the write-side guard: any dims about to be committed into
+ * profile files pass through here first. It is a safety net — the
+ * state-management bugs that produce inconsistent payloads are fixed
+ * separately, but if one slips through this clamp ensures the on-disk
+ * configs stay in the landscape convention.
  */
-static std::string patch_config_json_for_rotation(
-    const std::string &config_json,
-    const std::map<std::string, std::pair<uint32_t, uint32_t>> &patched_dims,
-    bool to_portrait,
-    rotation_angle_t angle)
+static void normalize_dims_for_rotation(uint32_t &w, uint32_t &h,
+                                        const std::string &rotation_angle_str)
 {
-    using json = nlohmann::json;
-
-    /* --- Pass A: Find encoder override files and swap their dimensions.
-     * The main config's profiles point to /tmp/profile_override_*.json files
-     * (created by apply_encoder_overrides).  Those profile files contain
-     * encoded_output_streams with /tmp/encoder_override_*.json paths.
-     * We need to: (1) load each profile override, (2) collect encoder paths,
-     * (3) swap width/height in each encoder file. --- */
+    (void)rotation_angle_str; /* Pass B: configs are ALWAYS landscape */
+    if (w < h)
     {
-        json cfg_pre;
-        try { cfg_pre = json::parse(config_json, nullptr, false); }
-        catch (...) {}
-        if (!cfg_pre.is_discarded())
-        {
-            /* Collect encoder file paths */
-            std::vector<std::string> enc_paths;
-
-            auto collect_encoders_from = [&](json &obj) {
-                if (obj.contains("encoded_output_streams") && obj["encoded_output_streams"].is_array())
-                {
-                    for (auto &eos : obj["encoded_output_streams"])
-                    {
-                        if (eos.contains("encoding") && eos["encoding"].is_string())
-                        {
-                            std::string p = eos["encoding"].get<std::string>();
-                            /* Only patch /tmp/ override files — vendor files under /etc/
-                             * have content_hash validation that rejects modifications. */
-                            if (!p.empty() && p.substr(0, 5) == "/tmp/")
-                                enc_paths.push_back(p);
-                        }
-                    }
-                }
-            };
-
-            /* Check if profiles have config_file references (two-level structure) */
-            if (cfg_pre.contains("profiles") && cfg_pre["profiles"].is_array())
-            {
-                for (auto &prof : cfg_pre["profiles"])
-                {
-                    if (prof.contains("config_file") && prof["config_file"].is_string())
-                    {
-                        std::string pf_path = prof["config_file"].get<std::string>();
-                        std::ifstream pf(pf_path);
-                        if (pf.is_open())
-                        {
-                            json pf_data;
-                            try { pf >> pf_data; } catch (...) {}
-                            pf.close();
-                            collect_encoders_from(pf_data);
-                        }
-                    }
-                    else
-                    {
-                        collect_encoders_from(prof);
-                    }
-                }
-            }
-            else
-            {
-                collect_encoders_from(cfg_pre);
-            }
-
-            /* Deduplicate */
-            std::sort(enc_paths.begin(), enc_paths.end());
-            enc_paths.erase(std::unique(enc_paths.begin(), enc_paths.end()), enc_paths.end());
-
-            HAL_LOG_INFO("hailo15_media: rotation_patch: found %zu encoder override files to patch",
-                         enc_paths.size());
-
-            for (const auto &path : enc_paths)
-            {
-                std::ifstream ef(path);
-                if (!ef.is_open())
-                {
-                    HAL_LOG_WARNING("hailo15_media: rotation_patch: cannot open %s", path.c_str());
-                    continue;
-                }
-                json enc_cfg;
-                try { ef >> enc_cfg; } catch (...) { ef.close(); continue; }
-                ef.close();
-
-                json *enc_root = &enc_cfg;
-                if (enc_cfg.contains("encoding") && enc_cfg["encoding"].is_object())
-                    enc_root = &enc_cfg["encoding"];
-                if (!enc_root->contains("input_stream"))
-                {
-                    HAL_LOG_WARNING("hailo15_media: rotation_patch: %s has no input_stream", path.c_str());
-                    continue;
-                }
-
-                auto &inp = (*enc_root)["input_stream"];
-                uint32_t w = inp.value("width", 0u);
-                uint32_t h = inp.value("height", 0u);
-                HAL_LOG_INFO("hailo15_media: rotation_patch: %s before swap: %ux%u, to_portrait=%d",
-                             path.c_str(), w, h, to_portrait);
-                if (to_portrait) std::swap(w, h);
-                inp["width"] = w;
-                inp["height"] = h;
-                HAL_LOG_INFO("hailo15_media: rotation_patch: %s after swap: %ux%u", path.c_str(), w, h);
-
-                /* Recompute content_hash to pass medialib validation. */
-                if (enc_cfg.contains("metadata") && enc_cfg["metadata"].is_object())
-                {
-                    auto h = compute_medialib_content_hash(enc_cfg);
-                    if (h) enc_cfg["metadata"]["content_hash"] = *h;
-                }
-
-                std::ofstream of(path);
-                if (of.is_open())
-                {
-                    of << enc_cfg.dump(4);
-                    of.close();
-                }
-            }
-        }
+        std::swap(w, h);
     }
-
-    /* --- Pass B: Patch rotation and app_input_streams in profile override files.
-     * The main config points to /tmp/profile_override_*.json files.  These contain
-     * application_settings (which may reference an external app_settings JSON file).
-     * We need to patch both the profile file and any referenced app_settings file. --- */
-    json cfg;
-    try { cfg = json::parse(config_json, nullptr, false); }
-    catch (...) { return config_json; }
-    if (cfg.is_discarded()) return config_json;
-
-    /* Helper: patch application_settings content (inline or loaded from file) */
-    auto patch_app_settings = [&](json &app_obj) {
-        if (!app_obj.contains("rotation")) app_obj["rotation"] = json::object();
-        app_obj["rotation"]["enabled"] = (angle != ROTATION_ANGLE_0);
-        {
-            const char *angle_str = "ROTATION_ANGLE_0";
-            switch (angle) {
-                case ROTATION_ANGLE_90:  angle_str = "ROTATION_ANGLE_90"; break;
-                case ROTATION_ANGLE_180: angle_str = "ROTATION_ANGLE_180"; break;
-                case ROTATION_ANGLE_270: angle_str = "ROTATION_ANGLE_270"; break;
-                default: break;
-            }
-            app_obj["rotation"]["angle"] = angle_str;
-        }
-
-        if (app_obj.contains("application_input_streams") &&
-            app_obj["application_input_streams"].contains("resolutions") &&
-            app_obj["application_input_streams"]["resolutions"].is_array())
-        {
-            for (auto &res : app_obj["application_input_streams"]["resolutions"])
-            {
-                if (to_portrait)
-                {
-                    uint32_t rw = res.value("width", 0u);
-                    uint32_t rh = res.value("height", 0u);
-                    res["width"] = rh;
-                    res["height"] = rw;
-                }
-            }
-        }
-    };
-
-    auto patch_profile_file = [&](const std::string &pf_path) {
-        std::ifstream pf(pf_path);
-        if (!pf.is_open()) return;
-        json pf_data;
-        try { pf >> pf_data; } catch (...) { pf.close(); return; }
-        pf.close();
-
-        bool changed = false;
-        if (pf_data.contains("application_settings"))
-        {
-            if (pf_data["application_settings"].is_string())
-            {
-                std::string as_path = pf_data["application_settings"].get<std::string>();
-                std::ifstream asf(as_path);
-                if (asf.is_open())
-                {
-                    json as_data;
-                    try { asf >> as_data; } catch (...) { asf.close(); return; }
-                    asf.close();
-                    patch_app_settings(as_data);
-                    /* Recompute content_hash within app_settings itself */
-                    if (as_data.contains("metadata") && as_data["metadata"].is_object())
-                    {
-                        auto h = compute_medialib_content_hash(as_data);
-                        if (h) as_data["metadata"]["content_hash"] = *h;
-                    }
-                    /* Write to a unique temp file per profile */
-                    std::string basename = pf_path;
-                    auto slash = basename.rfind('/');
-                    if (slash != std::string::npos) basename = basename.substr(slash + 1);
-                    auto dot = basename.rfind('.');
-                    if (dot != std::string::npos) basename = basename.substr(0, dot);
-                    std::string tmp_as = "/tmp/app_settings_rot_" + basename + ".json";
-                    std::ofstream of(tmp_as);
-                    if (of.is_open())
-                    {
-                        of << as_data.dump(4);
-                        of.close();
-                        pf_data["application_settings"] = tmp_as;
-                        changed = true;
-                    }
-                }
-            }
-            else if (pf_data["application_settings"].is_object())
-            {
-                patch_app_settings(pf_data["application_settings"]);
-                /* Recompute content_hash within inline app_settings */
-                if (pf_data["application_settings"].contains("metadata") &&
-                    pf_data["application_settings"]["metadata"].is_object())
-                {
-                    auto h = compute_medialib_content_hash(pf_data["application_settings"]);
-                    if (h) pf_data["application_settings"]["metadata"]["content_hash"] = *h;
-                }
-                changed = true;
-            }
-        }
-
-        if (changed)
-        {
-            /* Recompute content_hash for the profile override */
-            if (pf_data.contains("metadata") && pf_data["metadata"].is_object())
-            {
-                auto h = compute_medialib_content_hash(pf_data);
-                if (h) pf_data["metadata"]["content_hash"] = *h;
-            }
-            std::ofstream of(pf_path);
-            if (of.is_open())
-            {
-                of << pf_data.dump(4);
-                of.close();
-                HAL_LOG_INFO("hailo15_media: rotation_patch: patched profile %s", pf_path.c_str());
-            }
-        }
-    };
-
-    if (cfg.contains("profiles") && cfg["profiles"].is_array())
-    {
-        for (auto &prof : cfg["profiles"])
-        {
-            if (prof.contains("config_file") && prof["config_file"].is_string())
-            {
-                patch_profile_file(prof["config_file"].get<std::string>());
-            }
-        }
-    }
-
-    return cfg.dump();
 }
+
+/** Read the rotation angle string from an application_settings JSON object. */
+static std::string read_rotation_angle(const nlohmann::json &app_obj)
+{
+    if (app_obj.contains("rotation") && app_obj["rotation"].is_object() &&
+        app_obj["rotation"].contains("angle") &&
+        app_obj["rotation"]["angle"].is_string())
+    {
+        return app_obj["rotation"]["angle"].get<std::string>();
+    }
+    return "ROTATION_ANGLE_0";
+}
+
 
 /**
  * Full medialib shutdown + reinitialize for rotation transitions on large resolutions.
@@ -5029,6 +4998,13 @@ static int rotation_full_reinit(void *media_ctx, HalMediaContext *hm, Hailo15Med
 
     /* 13. Apply non-rotation image settings (flip, zoom, dewarp, etc.) via set_override_parameters. */
     {
+        /* Single read-modify-write under osd_state_mu (leaf lock, OSD-ops
+         * discipline from hailo15_osd_impl.cpp; priv->mutex is never held
+         * here): fetch -> mutate -> recalc OSD per stream -> ONE apply.
+         * Applying a pre-recalc profile copy afterwards would resurrect the
+         * overlays recalc just cleared; the single-cycle lock also orders
+         * this against concurrent OSD ops. */
+        std::lock_guard<std::mutex> osd_lock(priv->osd_state_mu);
         auto prof_exp = priv->media_lib->get_current_profile();
         if (prof_exp)
         {
@@ -5055,14 +5031,29 @@ static int rotation_full_reinit(void *media_ctx, HalMediaContext *hm, Hailo15Med
             }
             p.iq_settings.grayscale.enabled = cfg->grayscale || intrinsic_gray;
 
-            /* Recalculate OSD for new dimensions. */
+            /* Privacy must survive a full reinit: the rebuilt instance comes
+             * from the profile files, which never carried the runtime
+             * override (persistent overrides are instance-scoped and die
+             * with the torn-down medialib). Re-apply from cfg with the same
+             * apply/clear semantics as the light path below. */
+            if (cfg->privacy_mask && !cfg->digital_zoom)
+            {
+                apply_hal_privacy_to_profile(p, priv, cfg);
+            }
+            else if (!cfg->privacy_mask)
+            {
+                clear_encoder_privacy_masks(p);
+            }
+
+            /* Recalculate OSD for new dimensions (clears overlays that no
+             * longer fit the new geometry, in the same profile copy). */
             HalRotationAngle new_rot = cfg->rotation_angle;
             for (auto &kv : p.encoded_output_streams)
             {
                 uint32_t ew = 0, eh = 0;
                 std::visit([&](const auto &enc) { ew = enc.input_stream.width; eh = enc.input_stream.height; },
                            kv.second.encoding);
-                hailo15::osd_ml::recalculate_osd_on_layout_change(priv, kv.first, ew, eh, new_rot);
+                hailo15::osd_ml::recalculate_osd_in_profile(priv, p, kv.first, ew, eh, new_rot);
             }
 
             media_library_return r = priv->media_lib->set_override_parameters(p);
@@ -5094,8 +5085,14 @@ static int rotation_full_reinit(void *media_ctx, HalMediaContext *hm, Hailo15Med
 
     /* 15. Connect HAL bridge callbacks (encoder + frontend) to the new medialib objects. */
     {
-        priv->encoder_auto_feed_default = true;
-        priv->encoder_auto_feed_by_stream.clear();
+        /* Keep the caller-owned feed gate across the rebuild. In particular,
+         * camera-daemon disables auto-feed before entering this function so
+         * freshly allocated frontend buffers cannot reach the rebuilt
+         * encoders until ISP/OSD state has been replayed and IDRs are armed.
+         * Resetting the state here reopened that window immediately before
+         * connect_frontend() installed the new callbacks. Hailo15MediaPriv
+         * outlives the MediaLibrary instance, so its global default and
+         * per-stream overrides are already the authoritative runtime state. */
         int ce = connect_encoders(priv);
         if (ce != HAL_OK)
         {
@@ -5167,70 +5164,115 @@ static int hailo15_media_dynamic_change_image_config(void *media_ctx, const HalM
         return rotation_full_reinit(media_ctx, hm, priv, cfg);
     }
 
-    p.application_settings.rotation.enabled = (cfg->rotation_angle != HAL_ROTATION_ANGLE_0);
-    p.application_settings.rotation.angle = static_cast<rotation_angle_t>(cfg->rotation_angle);
-
-    p.application_settings.flip.enabled = (cfg->flip_direction != HAL_FLIP_DIRECTION_NONE);
-    p.application_settings.flip.direction = static_cast<flip_direction_t>(cfg->flip_direction);
-
-    p.application_settings.digital_zoom.enabled = cfg->digital_zoom;
-    if (cfg->digital_zoom)
+    /* Light in-place path: single profile RMW under osd_state_mu (leaf lock,
+     * OSD-ops discipline from hailo15_osd_impl.cpp; priv->mutex is never held
+     * here). The fetch above only served the rotation-dispatch decision —
+     * refetch under the lock so a concurrent OSD op's changes cannot be
+     * clobbered by a stale copy, and so the per-stream OSD recalcs below are
+     * applied by exactly ONE set_override_parameters. (Previously each recalc
+     * applied its own profile and the stale pre-recalc copy was written back
+     * afterwards, which could resurrect overlays the recalc had just cleared.)
+     * The BUFFER_ALLOCATION_ERROR fallback below re-enters the lock via
+     * rotation_full_reinit and therefore MUST stay outside this scope. */
+    media_library_return r = MEDIA_LIBRARY_SUCCESS;
+    bool rotation_moved = false;
     {
-        p.application_settings.digital_zoom.mode = DIGITAL_ZOOM_MODE_MAGNIFICATION;
-        p.application_settings.digital_zoom.magnification = static_cast<float>(cfg->digital_zoom_value);
-        clear_encoder_privacy_masks(p);
-    }
-
-    p.iq_settings.dewarp.enabled = cfg->dewarp;
-    p.stabilizer_settings.dis.enabled = cfg->dis;
-    p.stabilizer_settings.eis.enabled = cfg->eis;
-    /* A profile authored monochrome (the Infrared family) must keep
-     * grayscale ON; the transform toggle may only ADD grayscale, never disable an
-     * authored one. Otherwise flipping / resolution-switching in IR mode
-     * clobbers the B&W output into a purple color cast (IR-cut at night + IR LEDs +
-     * AWB on a color path). NOTE: the live profile value must not be OR-ed here —
-     * set_override_parameters() writes toggled values back into the stored profile,
-     * so after one gray=1 toggle the live value stays true until reboot and the
-     * toggle can never turn grayscale off again (the grayscale ratchet). The
-     * init-time authored snapshot (profile_authored_grayscale) is the only
-     * contamination-free source. */
-    const bool intrinsic_gray = profile_authored_grayscale(priv, p.name);
-    if (intrinsic_gray && !cfg->grayscale)
-    {
-        HAL_LOG_INFO("hailo15_media: grayscale toggle-off ignored - '%s' is authored "
-                     "monochrome",
-                     p.name.c_str());
-    }
-    p.iq_settings.grayscale.enabled = cfg->grayscale || intrinsic_gray;
-
-    if (cfg->privacy_mask && !cfg->digital_zoom)
-    {
-        apply_hal_privacy_to_profile(p, priv, cfg);
-    }
-    else if (!cfg->privacy_mask)
-    {
-        clear_encoder_privacy_masks(p);
-    }
-
-    /* Rotation / resolution changes require OSD overlay coordinate recalculation.
-     * Rescale font sizes proportionally to new encoder width (webserver-aligned behaviour). */
-    {
-        HalRotationAngle new_rot = cfg->rotation_angle;
-        for (auto &kv : p.encoded_output_streams)
+        std::lock_guard<std::mutex> osd_lock(priv->osd_state_mu);
+        auto rmw_exp = priv->media_lib->get_current_profile();
+        if (!rmw_exp)
         {
-            uint32_t ew = 0;
-            uint32_t eh = 0;
-            std::visit([&](const auto &enc) { ew = enc.input_stream.width; eh = enc.input_stream.height; },
-                       kv.second.encoding);
-            hailo15::osd_ml::recalculate_osd_on_layout_change(priv, kv.first, ew, eh, new_rot);
+            return HAL_ERROR;
+        }
+        p = rmw_exp.value();
+
+
+        /* Re-check rotation under the lock: a concurrent rotation_full_reinit
+         * may have changed it since the dispatch fetch above. Routing a real
+         * rotation delta through this light path risks the wedge-prone
+         * in-place pipeline restart (see the dispatch comment above); reroute
+         * to the full reinit after the lock is released (it re-enters
+         * osd_state_mu itself). */
+        if (p.application_settings.rotation.effective_value() !=
+            static_cast<rotation_angle_t>(cfg->rotation_angle))
+        {
+            rotation_moved = true;
+        }
+
+        if (!rotation_moved)
+        {
+            p.application_settings.rotation.enabled = (cfg->rotation_angle != HAL_ROTATION_ANGLE_0);
+            p.application_settings.rotation.angle = static_cast<rotation_angle_t>(cfg->rotation_angle);
+
+            p.application_settings.flip.enabled = (cfg->flip_direction != HAL_FLIP_DIRECTION_NONE);
+            p.application_settings.flip.direction = static_cast<flip_direction_t>(cfg->flip_direction);
+
+            p.application_settings.digital_zoom.enabled = cfg->digital_zoom;
+            if (cfg->digital_zoom)
+            {
+                p.application_settings.digital_zoom.mode = DIGITAL_ZOOM_MODE_MAGNIFICATION;
+                p.application_settings.digital_zoom.magnification = static_cast<float>(cfg->digital_zoom_value);
+                clear_encoder_privacy_masks(p);
+            }
+
+            p.iq_settings.dewarp.enabled = cfg->dewarp;
+            p.stabilizer_settings.dis.enabled = cfg->dis;
+            p.stabilizer_settings.eis.enabled = cfg->eis;
+            /* A profile authored monochrome (the Infrared family) must keep
+             * grayscale ON; the transform toggle may only ADD grayscale, never disable an
+             * authored one. Otherwise flipping / resolution-switching in IR mode
+             * clobbers the B&W output into a purple color cast (IR-cut at night + IR LEDs +
+             * AWB on a color path). NOTE: the live profile value must not be OR-ed here —
+             * set_override_parameters() writes toggled values back into the stored profile,
+             * so after one gray=1 toggle the live value stays true until reboot and the
+             * toggle can never turn grayscale off again (the grayscale ratchet). The
+             * init-time authored snapshot (profile_authored_grayscale) is the only
+             * contamination-free source. */
+            const bool intrinsic_gray = profile_authored_grayscale(priv, p.name);
+            if (intrinsic_gray && !cfg->grayscale)
+            {
+                HAL_LOG_INFO("hailo15_media: grayscale toggle-off ignored - '%s' is authored "
+                             "monochrome",
+                             p.name.c_str());
+            }
+            p.iq_settings.grayscale.enabled = cfg->grayscale || intrinsic_gray;
+
+            if (cfg->privacy_mask && !cfg->digital_zoom)
+            {
+                apply_hal_privacy_to_profile(p, priv, cfg);
+            }
+            else if (!cfg->privacy_mask)
+            {
+                clear_encoder_privacy_masks(p);
+            }
+
+            /* Rotation / resolution changes require OSD overlay recalculation:
+             * clear overlays that no longer fit the new stream geometry, in the
+             * same profile copy the single apply below ships (webserver-aligned
+             * behaviour). */
+            {
+                HalRotationAngle new_rot = cfg->rotation_angle;
+                for (auto &kv : p.encoded_output_streams)
+                {
+                    uint32_t ew = 0;
+                    uint32_t eh = 0;
+                    std::visit([&](const auto &enc) { ew = enc.input_stream.width; eh = enc.input_stream.height; },
+                               kv.second.encoding);
+                    hailo15::osd_ml::recalculate_osd_in_profile(priv, p, kv.first, ew, eh, new_rot);
+                }
+            }
+
+            const auto transform_t0 = std::chrono::steady_clock::now();
+            r = priv->media_lib->set_override_parameters(p);
+            HAL_LOG_INFO("[TIMING] set_transform: set_override_parameters=%lldms (in-place rotation/flip path)",
+                         static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - transform_t0).count()));
         }
     }
-
-    const auto transform_t0 = std::chrono::steady_clock::now();
-    media_library_return r = priv->media_lib->set_override_parameters(p);
-    HAL_LOG_INFO("[TIMING] set_transform: set_override_parameters=%lldms (in-place rotation/flip path)",
-                 std::chrono::duration_cast<std::chrono::milliseconds>(
-                     std::chrono::steady_clock::now() - transform_t0).count());
+    if (rotation_moved)
+    {
+        HAL_LOG_INFO("hailo15_media: rotation changed concurrently; rerouting to rotation_full_reinit");
+        return rotation_full_reinit(media_ctx, hm, priv, cfg);
+    }
     if (r == MEDIA_LIBRARY_BUFFER_ALLOCATION_ERROR)
     {
         /* Large-res transform (flip/dewarp) OOM'd on a fragmented CMA — the
@@ -5442,11 +5484,43 @@ static int hailo15_media_override_stream_params(void *media_ctx, const HalStream
     config_profile_t p = prof_exp.value();
     // Save original profile for restart detection (framerate changes need buffer pool reallocation).
     const config_profile_t prev_p = p;
+    // Resolve file-backed encoder configs before mutating p. Resolving prev_p
+    // later can observe the same backing entry after mutation and make the old
+    // and new maps look identical.
+    const auto original_encoder_map = p.to_encoder_config_map();
+    bool explicit_codec_change = false;
+    bool explicit_hevc_gop_change = false;
 
     for (uint32_t i = 0; i < batch->stream_count; i++)
     {
         const HalStreamOverride &ov = batch->streams[i];
         const std::string sid(ov.stream_id);
+
+        const auto original_it = original_encoder_map.find(sid);
+        if (original_it != original_encoder_map.end())
+        {
+            const auto *original =
+                std::get_if<hailo_encoder_config_t>(&original_it->second);
+            if (original)
+            {
+                if (ov.encoder_codec[0] != '\0')
+                {
+                    const std::string requested_codec(ov.encoder_codec);
+                    const auto requested_type =
+                        (requested_codec == "h265" || requested_codec == "HEVC")
+                            ? CODEC_TYPE_HEVC
+                            : CODEC_TYPE_H264;
+                    explicit_codec_change = explicit_codec_change ||
+                        original->output_stream.codec != requested_type;
+                }
+                if (ov.encoder_gop > 0 &&
+                    original->output_stream.codec == CODEC_TYPE_HEVC &&
+                    original->rate_control.intra_pic_rate != ov.encoder_gop)
+                {
+                    explicit_hevc_gop_change = true;
+                }
+            }
+        }
 
         // --- Override frontend input stream ---
         if (ov.input_width > 0 || ov.input_height > 0 || ov.input_framerate > 0)
@@ -5523,10 +5597,15 @@ static int hailo15_media_override_stream_params(void *media_ctx, const HalStream
     // set_override_parameters only does an in-place restart that leaves multi_resize timestamp
     // accumulators stale, causing buffer pool exhaustion.  Do a full ML destroy+recreate instead.
     const bool full_reinit_required =
-        ml_stream_restart_required(prev_p, p) || encoder_input_layout_changed(prev_p, p);
+        ml_stream_restart_required(prev_p, p) || encoder_input_layout_changed(prev_p, p) ||
+        encoder_inplace_ineffective_change(prev_p, p) || explicit_codec_change ||
+        explicit_hevc_gop_change;
     HAL_LOG_INFO("hailo15_media: override_stream_params: full_reinit_required=%d, "
+                 "explicit_codec_change=%d, explicit_hevc_gop_change=%d, "
                  "prev_framerate=%u, new_framerate=%u",
                  full_reinit_required,
+                 explicit_codec_change,
+                 explicit_hevc_gop_change,
                  prev_p.application_settings.application_input_streams.resolutions.empty() ? 0 :
                      prev_p.application_settings.application_input_streams.resolutions[0].framerate,
                  p.application_settings.application_input_streams.resolutions.empty() ? 0 :
@@ -5601,7 +5680,12 @@ static std::string hailo15_generate_pipeline_config_json(
 {
     using json = nlohmann::json;
 
-    json cfg = json::parse(stored_json);
+    json cfg = json::parse(stored_json, nullptr, false);
+    if (cfg.is_discarded())
+    {
+        HAL_LOG_ERROR("hailo15_media: generate_pipeline_config_json: stored config JSON is corrupted");
+        return std::string();
+    }
 
     /* Preserve the profile that is active in MediaLibrary.  The stored JSON
      * commonly declares a daytime default, which would otherwise replace an
@@ -5710,8 +5794,16 @@ static std::string hailo15_generate_pipeline_config_json(
                              * poisoned resolutions as "expected" and forces every
                              * scaled encoder to the input resolution on the wire —
                              * while the daemon still reports the encoder dims. */
-                            const uint32_t dst_w = (sc.encoder_width > 0U) ? sc.encoder_width : sc.input_width;
-                            const uint32_t dst_h = (sc.encoder_height > 0U) ? sc.encoder_height : sc.input_height;
+                            uint32_t dst_w = (sc.encoder_width > 0U) ? sc.encoder_width : sc.input_width;
+                            uint32_t dst_h = (sc.encoder_height > 0U) ? sc.encoder_height : sc.input_height;
+                            /* Orientation guard: same convention as
+                             * align_resolutions — the resolution rows in
+                             * application_settings must be landscape under
+                             * Pass B regardless of rotation angle. */
+                            {
+                                const std::string rs = read_rotation_angle(app_obj);
+                                normalize_dims_for_rotation(dst_w, dst_h, rs);
+                            }
                             if (sc.input_framerate > 0)  r["framerate"] = sc.input_framerate;
                             if (dst_w > 0)                r["width"]     = dst_w;
                             if (dst_h > 0)                r["height"]    = dst_h;
@@ -5841,8 +5933,15 @@ static std::string hailo15_generate_pipeline_config_json(
                         he["rate_control"]["bitrate"]["target_bitrate"] = sc.encoder_bitrate;
                     if (sc.encoder_gop > 0 && he.contains("rate_control"))
                         he["rate_control"]["intra_pic_rate"] = sc.encoder_gop;
-                    if (sc.encoder_gop > 0 && sc.encoder_gop <= 8 && he.contains("gop_config"))
-                        he["gop_config"]["gop_size"] = sc.encoder_gop;
+                    if (sc.encoder_gop > 0 && he.contains("gop_config"))
+                    {
+                        if (sc.encoder_gop <= 8)
+                            he["gop_config"]["gop_size"] = sc.encoder_gop;
+                        else if (codec_type == "CODEC_TYPE_HEVC")
+                            he["gop_config"]["gop_size"] = 8; /* >8 rejected by lib (init fails, encoder cannot start) */
+                        else
+                            he["gop_config"]["gop_size"] = 1; /* h264 release granularity: 1 = per-frame (2 batches 66ms ticks) */
+                    }
                 }
 
                 /* Write injected encoder file */
@@ -5919,9 +6018,36 @@ static std::string hailo15_generate_pipeline_config_json(
             }
             auto &entry = *entry_ptr;
 
-            std::string codec_type = (std::string(sc.codec) == "h265" || std::string(sc.codec) == "HEVC")
-                                         ? "CODEC_TYPE_HEVC"
-                                         : "CODEC_TYPE_H264";
+            /* Codec: only a request that names one changes it. Every other
+             * field below keeps the stream's value when the request leaves it
+             * at 0; the codec used to be written unconditionally, with an
+             * empty request codec falling through as H.264. A partial request
+             * does reach this function: override_stream_params() turns an
+             * encoder reconfigure that leaves the codec empty ("no change" by
+             * the EncoderReconfigRequest convention - what the ONVIF service
+             * sends for a resolution-only update) into a reconfig for the
+             * full reinit. Measured on a bench unit 2026-11-30, H.265 stream:
+             * a resolution-only update rebuilt it as H.264 and reported
+             * success; a frame-rate-only one left a dead stream and the daemon
+             * exited. codec_type is the codec the stream ends up with; the
+             * gop_size rule below needs it. */
+            const bool codec_requested = sc.codec[0] != '\0';
+            std::string codec_type = codec_requested
+                                         ? ((std::string(sc.codec) == "h265" || std::string(sc.codec) == "HEVC")
+                                                ? std::string("CODEC_TYPE_HEVC")
+                                                : std::string("CODEC_TYPE_H264"))
+                                         : std::string();
+            /* Writes the requested codec, or reads the stream's current one. */
+            auto apply_codec = [&](json &output_stream) {
+                if (codec_requested)
+                {
+                    output_stream["codec"] = codec_type;
+                }
+                else if (output_stream.contains("codec") && output_stream["codec"].is_string())
+                {
+                    codec_type = output_stream["codec"].get<std::string>();
+                }
+            };
 
             if (entry.contains("encoding") && entry["encoding"].is_object())
             {
@@ -5931,9 +6057,9 @@ static std::string hailo15_generate_pipeline_config_json(
                     auto &he = enc["hailo_encoder"];
                     if (he.contains("config") && he["config"].contains("output_stream"))
                     {
-                        he["config"]["output_stream"]["codec"] = codec_type;
-                        HAL_LOG_INFO("hailo15_media: generate_config: set codec=%s for inline stream[%u]",
-                                     codec_type.c_str(), i);
+                        apply_codec(he["config"]["output_stream"]);
+                        HAL_LOG_INFO("hailo15_media: generate_config: %s codec=%s for inline stream[%u]",
+                                     codec_requested ? "set" : "kept", codec_type.c_str(), i);
                     }
                 }
             }
@@ -5965,9 +6091,27 @@ static std::string hailo15_generate_pipeline_config_json(
                             auto &inp = enc_obj["input_stream"];
                             const uint32_t patched_fps =
                                 (sc.encoder_framerate > 0U) ? sc.encoder_framerate : sc.input_framerate;
+                            uint32_t enc_w = sc.encoder_width;
+                            uint32_t enc_h = sc.encoder_height;
+                            /* Orientation guard: encoder input_stream dims
+                             * follow the same Pass B convention as the app
+                             * resolutions — landscape regardless of rotation
+                             * (medialib swaps internally for 90/270). */
+                            if (enc_w > 0 && enc_h > 0)
+                            {
+                                /* Read rotation from the app-settings this
+                                 * generate pass is about to write (or has
+                                 * already written); fall back to profile
+                                 * default (rot=0) if unavailable. */
+                                normalize_dims_for_rotation(enc_w, enc_h,
+                                    read_rotation_angle(active_prof->contains("application_settings")
+                                        && (*active_prof)["application_settings"].is_object()
+                                            ? (*active_prof)["application_settings"]
+                                            : json::object()));
+                            }
                             if (patched_fps > 0)          inp["framerate"] = patched_fps;
-                            if (sc.encoder_width > 0)     inp["width"]     = sc.encoder_width;
-                            if (sc.encoder_height > 0)    inp["height"]    = sc.encoder_height;
+                            if (enc_w > 0)                inp["width"]     = enc_w;
+                            if (enc_h > 0)                inp["height"]    = enc_h;
                         }
 
                         /* hailo_encoder config */
@@ -5977,7 +6121,7 @@ static std::string hailo15_generate_pipeline_config_json(
                             /* output_stream codec */
                             if (he.contains("config") && he["config"].contains("output_stream"))
                             {
-                                he["config"]["output_stream"]["codec"] = codec_type;
+                                apply_codec(he["config"]["output_stream"]);
                             }
                             /* rate_control: bitrate, intra_pic_rate (GOP) */
                             if (he.contains("rate_control"))
@@ -5994,10 +6138,26 @@ static std::string hailo15_generate_pipeline_config_json(
                             }
                             /* gop_config: only write gop_size when the value is a valid Hantro
                              * B-frame hierarchy (1-8). Larger values are I-frame intervals
-                             * already routed through intra_pic_rate above. */
-                            if (sc.encoder_gop > 0 && sc.encoder_gop <= 8 && he.contains("gop_config"))
+                             * already routed through intra_pic_rate above — EXCEPT on HEVC,
+                             * where 1.13 keys IDR cadence off gop_size (see
+                             * encoder_inplace_ineffective_change): an h265 stream must carry
+                             * its full IDR interval here or it falls back to the file's
+                             * previous gop_size (measured IDR-every-2-frames storm). On h264,
+                             * normalize an out-of-range leftover from an HEVC phase. */
+                            if (sc.encoder_gop > 0 && he.contains("gop_config"))
                             {
-                                he["gop_config"]["gop_size"] = sc.encoder_gop;
+                                if (sc.encoder_gop <= 8)
+                                {
+                                    he["gop_config"]["gop_size"] = sc.encoder_gop;
+                                }
+                                else if (codec_type == "CODEC_TYPE_HEVC")
+                                {
+                                    he["gop_config"]["gop_size"] = 8; /* >8 rejected by lib (init fails, encoder cannot start) */
+                                }
+                                else
+                                {
+                                    he["gop_config"]["gop_size"] = 1; /* h264 release granularity: 1 = per-frame */
+                                }
                             }
                         }
 
@@ -6017,8 +6177,9 @@ static std::string hailo15_generate_pipeline_config_json(
                         };
                         if (write_enc_file(enc_path))
                         {
-                            HAL_LOG_INFO("hailo15_media: generate_config: updated encoder file '%s' (framerate=%u, bitrate=%u, gop=%u, codec=%s)",
-                                         enc_path.c_str(), sc.encoder_framerate, sc.encoder_bitrate, sc.encoder_gop, codec_type.c_str());
+                            HAL_LOG_INFO("hailo15_media: generate_config: updated encoder file '%s' (framerate=%u, bitrate=%u, gop=%u, codec=%s%s)",
+                                         enc_path.c_str(), sc.encoder_framerate, sc.encoder_bitrate, sc.encoder_gop, codec_type.c_str(),
+                                         codec_requested ? "" : " (kept)");
                         }
                         else
                         {
@@ -6102,6 +6263,36 @@ static std::string hailo15_generate_pipeline_config_json(
 
             auto &res_arr = input_streams["resolutions"];
 
+            /* Orientation consistency: normalize every dim (existing and
+             * injected) to match the rotation angle baked in this same
+             * object. The layout-poisoning bug produced "rot=0 + portrait
+             * dims" configs because multiple state sources disagreed;
+             * this guard makes the on-disk layout self-consistent
+             * regardless of upstream state. */
+            const std::string rot_str = read_rotation_angle(app_obj);
+
+            /* Normalize existing rows */
+            for (auto &r : res_arr)
+            {
+                if (!r.contains("width") || !r.contains("height")) continue;
+                /* .value() is type-safe (returns fallback on wrong type);
+                 * .get<uint32_t>() would throw on a non-numeric field. */
+                uint32_t w = r.value("width", 0u);
+                uint32_t h = r.value("height", 0u);
+                if (w == 0 || h == 0) continue;
+                const uint32_t ow = w, oh = h;
+                normalize_dims_for_rotation(w, h, rot_str);
+                if (w != ow || h != oh)
+                {
+                    HAL_LOG_INFO("hailo15_media: generate_config: orientation clamp "
+                                 "for '%s' %ux%u -> %ux%u (rotation=%s)",
+                                 r.value("stream_id", "").c_str(), ow, oh, w, h,
+                                 rot_str.c_str());
+                    r["width"] = w;
+                    r["height"] = h;
+                }
+            }
+
             /* Collect existing resolution stream_ids and default pool_max_buffers */
             std::set<std::string> res_ids;
             uint32_t default_pool_buffers = 30;
@@ -6110,7 +6301,7 @@ static std::string hailo15_generate_pipeline_config_json(
                 if (r.contains("stream_id") && r["stream_id"].is_string())
                     res_ids.insert(r["stream_id"].get<std::string>());
                 if (r.contains("pool_max_buffers"))
-                    default_pool_buffers = r["pool_max_buffers"].get<uint32_t>();
+                    default_pool_buffers = r.value("pool_max_buffers", 30u);
             }
 
             /* Build dimension lookup from reconfig streams */
@@ -6129,10 +6320,12 @@ static std::string hailo15_generate_pipeline_config_json(
                 if (res_ids.count(sid)) continue;
                 auto dit = dim_map.find(sid);
                 if (dit == dim_map.end()) continue;
+                uint32_t w = dit->second.w, h = dit->second.h;
+                normalize_dims_for_rotation(w, h, rot_str);
                 res_arr.push_back({
                     {"stream_id", sid},
-                    {"width", dit->second.w},
-                    {"height", dit->second.h},
+                    {"width", w},
+                    {"height", h},
                     {"framerate", dit->second.fps},
                     {"pool_max_buffers", default_pool_buffers}
                 });
@@ -6421,8 +6614,19 @@ static int reinit_media_library_on_stream_change(HalMediaContext *hm,
                          ml_pipeline_state_str(state), static_cast<int>(state));
         });
 
-    // Update stored config
-    priv->stored_config_json = new_config_json;
+    /* Store the config that was actually initialized. With encoder overrides
+     * applied (skip_encoder_overrides=false: stream add/remove, forced
+     * rebuilds) fixed_config is NOT new_config_json: the override pass
+     * rewrites encoder files and application_settings and repoints the
+     * profile at those copies. Storing the pre-override JSON left
+     * stored_config_json describing a pipeline that is not the one running.
+     * The next single-stream full reinit (override_stream_params, e.g. a codec
+     * change) then rebuilt the OTHER streams' frontend from stored_config_json
+     * but their encoders from the override-patched files; a stream whose
+     * runtime resolution differed from its override came up with mismatched
+     * geometry - auto_feed add_buffer() rejected every frame, FEED_STALL_ALARM.
+     * Same re-sync the init path does after its own override pass. */
+    priv->stored_config_json = fixed_config;
 
     // Get profile, rebuild contexts
     auto prof_exp = priv->media_lib->get_current_profile();
@@ -6519,21 +6723,61 @@ static int reinit_media_library_on_stream_change(HalMediaContext *hm,
     return HAL_OK;
 }
 
-/* True iff the prev->new profile change touches nothing but encoder input
- * framerate — codec type, bitrate, GOP and input width/height are all
- * unchanged, and no stream was added or removed.
+/* True iff the prev->new profile change is eligible for the light
+ * set_override_parameters() path: no codec change (proven fake-success on
+ * medialib 1.13 — set_override does not apply an encoder codec flip), no
+ * bitrate/GOP change (those go through apply_profile_override_and_refresh,
+ * which is already in-place), no frame-rate change (see below), and no
+ * stream was added or removed.
  *
- * Used to decide whether reconfigure_pipeline can take the light
- * set_override_parameters() path, which is only ever eligible for a STOPPED
- * pipeline (see reconfigure_pipeline: set_override on a running pipeline
- * races live GStreamer dataflow threads). The reconfig request always
- * carries the full encoder state, so this is a prev-vs-new delta check, not
- * a field-presence check. */
-static bool reconfigure_is_fps_only(const config_profile_t &prev_p,
-                                    const config_profile_t &new_p)
+ * Resolution changes ARE eligible: the vendor's set_override_parameters()
+ * internally decides restart-vs-pause-vs-apply (media_library.cpp
+ * three-level decision). For a resolution delta it takes the restart level
+ * (stop_pipeline → apply → start_pipeline), which drains all GStreamer
+ * dataflow threads before touching encoder/scaler state — the safety
+ * property the old HAL light path lacked when it raced running pad tasks.
+ * The vendor's restart (~1-2s) is still far cheaper than our full
+ * destroy+recreate (~5-6s) because it does not reload HEFs or reallocate
+ * buffer pools from scratch. Whether the vendor does restart for a given
+ * resolution delta is decided by the caller (ml_stream_restart_required).
+ *
+ * Frame-rate changes are NOT eligible. MediaLibrary::stream_restart_required()
+ * has no frame-rate clause, so the vendor applies a frame-rate delta in
+ * place: the pipeline keeps running and the encoders keep the frame rate
+ * they were configured with (medialib 1.13.0 logs "Output streams changes
+ * - Added: 0, Removed: 0, Modified: 0"). The profile is left inconsistent -
+ * frontend row at the new rate, encoder input_stream.framerate at the old
+ * one - and the daemon reports the encoder's value as the running frame
+ * rate. platform-api routes by that value, so the next frame-rate change
+ * on the stream is taken for "already at that rate" (settings panel: a
+ * silent no-op) or goes down the encoder-reconfigure path with an empty
+ * codec (full reinit; before the generate_config fix that rebuilt the
+ * H.265 stream as H.264 and the daemon exited). Measured on a bench unit
+ * 2026-11-30. override_stream_params() already sends frame-rate changes to
+ * the full reinit (its comment: buffer pools are sized per frame rate and
+ * an in-place change leaves multi_resize timestamp accumulators stale);
+ * this path now does the same.
+ *
+ * The reconfig request always carries the full encoder state, so this is a
+ * prev-vs-new delta check, not a field-presence check. */
+static bool reconfigure_is_light_eligible(const config_profile_t &prev_p,
+                                          const config_profile_t &new_p)
 {
     auto prev_map = prev_p.to_encoder_config_map();
     auto new_map = new_p.to_encoder_config_map();
+
+    /* Frontend output frame rate per stream: any delta makes the change
+     * ineligible (see the comment above). */
+    for (const auto &pr : prev_p.application_settings.application_input_streams.resolutions)
+    {
+        for (const auto &nr : new_p.application_settings.application_input_streams.resolutions)
+        {
+            if (pr.stream_id == nr.stream_id && pr.framerate != nr.framerate)
+            {
+                return false; /* frame-rate delta — full reinit */
+            }
+        }
+    }
 
     auto rate_of = [](const encoder_config_t &cfg) -> std::pair<uint32_t, uint32_t> {
         return std::visit(
@@ -6548,18 +6792,9 @@ static bool reconfigure_is_fps_only(const config_profile_t &prev_p,
             },
             cfg);
     };
-
-    auto dims_of = [](const encoder_config_t &cfg) -> std::pair<uint32_t, uint32_t> {
-        return std::visit(
-            [](const auto &c) -> std::pair<uint32_t, uint32_t> {
-                using T = std::decay_t<decltype(c)>;
-                if constexpr (std::is_same_v<T, hailo_encoder_config_t>)
-                {
-                    return {c.input_stream.width, c.input_stream.height};
-                }
-                return {0, 0};
-            },
-            cfg);
+    auto fps_of = [](const encoder_config_t &cfg) -> uint32_t {
+        const auto *c = std::get_if<hailo_encoder_config_t>(&cfg);
+        return c ? c->input_stream.framerate : 0U;
     };
 
     for (const auto &entry : new_map)
@@ -6571,23 +6806,19 @@ static bool reconfigure_is_fps_only(const config_profile_t &prev_p,
         }
         if (get_encoder_type_from_cfg(pit->second) != get_encoder_type_from_cfg(entry.second))
         {
-            return false; /* codec type changed */
+            return false; /* codec type changed — fake-success, must full reinit */
         }
         if (rate_of(pit->second) != rate_of(entry.second))
         {
-            return false; /* bitrate or gop changed */
+            return false; /* bitrate or gop changed — in-place path handles these */
         }
-        if (dims_of(pit->second) != dims_of(entry.second))
+        if (fps_of(pit->second) != fps_of(entry.second))
         {
-            /* Resolution deltas take the full reinit: the in-place frontend
-             * override rebuilds the sensor/scaler topology while GStreamer
-             * streaming threads may still be live (the recursive_mutex
-             * SIGSEGV family — observed on a field device when a
-             * retune-level set_override_parameters raced a straggler). Only
-             * framerate-only changes stay eligible, and even those only on a
-             * stopped pipeline (see reconfigure_pipeline). */
-            return false; /* width or height changed */
+            return false; /* encoder input frame-rate delta — full reinit */
         }
+        /* Resolution (input_stream width/height) deltas are allowed here;
+         * whether the vendor restarts the pipeline for them is decided by
+         * the caller. */
     }
     for (const auto &entry : prev_map)
     {
@@ -6599,39 +6830,517 @@ static bool reconfigure_is_fps_only(const config_profile_t &prev_p,
     return true;
 }
 
-/* Apply a framerate-only reconfigure through the light in-place
- * set_override_parameters() path, bypassing the ~4s full MediaLibrary destroy/recreate.
- * ONLY eligible for a STOPPED pipeline — the caller enforces this; on a running
- * pipeline every reconfigure takes the full reinit (racing dataflow threads).
+/* try_light_reconfigure() does not hand the vendor the target profile in one
+ * call: it loops over the reconfig entries in request order and gives
+ * set_override_parameters() one profile per stream (current profile + that
+ * stream's resolution/framerate). The vendor evaluates
+ * stream_restart_required() on each of those calls, against the profile as the
+ * PREVIOUS iterations left it - not against prev_p -> p as a whole. A request
+ * that changes two streams can therefore satisfy the whole-request
+ * vendor_restarts gate and still contain a step the vendor applies without a
+ * restart. {main 480, sub 720, third 720} -> {main 360, sub 720, third 540}
+ * removes 480, so the request restarts as a whole; applied per stream, the
+ * main step restarts, then the third step finds sub still at 720 and the
+ * vendor recreates the encoders in place on the running pipeline (medialib
+ * 1.13.0: "Recreating encoders due to profile change" with no "Restarting
+ * pipeline") - the state the whole-request gate exists to keep out.
+ *
+ * Replay the loop here, in the order it will run, and report the first step
+ * that changes a stream's frontend resolution/framerate without making the
+ * vendor restart the pipeline. Entries that leave their stream unchanged are
+ * no-ops for the vendor and pass.
+ *
+ * Returns true when every changing step restarts the pipeline. Returns false
+ * otherwise, with `unsafe_stream` set to the offending stream and
+ * `unsafe_step` to its request index. The predicate reads the frontend
+ * resolution rows only, so the replay mirrors exactly what
+ * apply_frontend_stream_override() writes there (destination geometry with its
+ * landscape guard, and framerate). */
+static bool light_path_every_step_restarts(const config_profile_t &prev_p,
+                                           const HalPipelineReconfig *reconfig,
+                                           std::string &unsafe_stream, uint32_t &unsafe_step)
+{
+    config_profile_t cur = prev_p;
+    for (uint32_t i = 0; i < reconfig->stream_count; i++)
+    {
+        const HalPipelineStreamConfig &sc = reconfig->streams[i];
+        const std::string sid(sc.stream_id);
+        /* Same values the light-path loop derives for this entry. */
+        const uint32_t w = (sc.encoder_width > 0U) ? sc.encoder_width : sc.input_width;
+        const uint32_t h = (sc.encoder_height > 0U) ? sc.encoder_height : sc.input_height;
+        const uint32_t f = (sc.encoder_framerate > 0U) ? sc.encoder_framerate : sc.input_framerate;
+        if (!(w > 0U && h > 0U) && !(f > 0U))
+        {
+            continue; /* the light path skips entries with neither res nor fps */
+        }
+
+        config_profile_t step = cur;
+        bool found = false;
+        bool changed = false;
+        for (auto &res : step.application_settings.application_input_streams.resolutions)
+        {
+            if (res.stream_id != sid)
+            {
+                continue;
+            }
+            found = true;
+            if (w > 0U && h > 0U)
+            {
+                uint32_t nw = w;
+                uint32_t nh = h;
+                if (nw < nh)
+                {
+                    std::swap(nw, nh); /* landscape guard, as apply_frontend_stream_override */
+                }
+                changed = changed || res.dimensions.destination_width != nw ||
+                          res.dimensions.destination_height != nh;
+                res.dimensions.destination_width = nw;
+                res.dimensions.destination_height = nh;
+            }
+            if (f > 0U)
+            {
+                changed = changed || res.framerate != f;
+                res.framerate = f;
+            }
+            break;
+        }
+        if (!found)
+        {
+            /* apply_frontend_stream_override() fails for an unknown stream and
+             * the light path falls back to the heavy path on its own. */
+            continue;
+        }
+        if (!changed)
+        {
+            continue; /* no-op for the vendor */
+        }
+        if (!ml_stream_restart_required(cur, step))
+        {
+            unsafe_stream = sid;
+            unsafe_step = i;
+            return false;
+        }
+        cur = step; /* the next iteration is evaluated against this state */
+    }
+    return true;
+}
+
+/* How long the light path waits for the first frame of a reconfigured stream. */
+constexpr auto kOsdSettleTimeout = std::chrono::milliseconds(2500);
+
+/* How long frontend callbacks are held after a light-path change under OSD returns. The
+ * app rebuilds its frame subscriptions right after the call. In every other path that
+ * rebuild happens before the first frame after a restart; here frames already flow when the
+ * call returns, because the OSD settle waited for one. camera-daemon's rebuild is not safe
+ * against a callback in flight - VideoSource::init_from_context() clears the slots whose
+ * addresses it handed to the HAL as callback userdata, with no lock and no drain - and with
+ * frames flowing it crashed that way (SIGSEGV in handle_video_frame_for_routing through two
+ * stale callbacks at once, one light-path switch in 25 on a bench unit, 2026-12-01). Give the
+ * rebuild the quiet start it has elsewhere. The hold outlasts the rebuild many times (~3 ms
+ * measured) and is about as long as the app's own tail before it restarts its publishers,
+ * so it adds no visible interruption. The proper fix belongs in the app. */
+constexpr auto kFrontendHoldAfterSettle = std::chrono::milliseconds(250);
+
+/* Drops frontend callbacks for `hold` from now on and waits, bounded, for the ones in
+ * flight. True when none is running, so that none can start either when the caller
+ * returns; false when one is still running - the hold stays, the caller must not return
+ * success then (see try_light_reconfigure). */
+/* How long the light path waits for the frontend callbacks in flight to finish. A callback
+ * that runs longer than this is stalled; the light path then fails instead of returning. */
+constexpr auto kFrontendDrainWait = std::chrono::milliseconds(200);
+
+static bool hold_frontend_callbacks(Hailo15MediaPriv *priv, std::chrono::milliseconds hold)
+{
+    const auto until = std::chrono::steady_clock::now() + hold;
+    priv->frontend_hold_until_ms.store(
+        std::chrono::duration_cast<std::chrono::milliseconds>(until.time_since_epoch()).count());
+    priv->frontend_hold_log_pending.store(true);
+    std::unique_lock<std::mutex> lock(priv->callback_lifecycle_mu);
+    if (priv->callback_lifecycle_cv.wait_for(
+            lock, kFrontendDrainWait, [&] { return priv->frontend_callbacks_inflight == 0; }))
+    {
+        return true;
+    }
+    HAL_LOG_WARNING("hailo15_media: light path: %u frontend callback(s) still in flight %lldms into "
+                    "the frontend hold of %lldms",
+                    priv->frontend_callbacks_inflight, static_cast<long long>(kFrontendDrainWait.count()),
+                    static_cast<long long>(hold.count()));
+    return false;
+}
+
+/* Blocks, bounded, until every stream in `sids` delivered an encoded packet since `before`.
+ * Returns the ones that did not. No lock is held across the wait. */
+static std::vector<std::string> wait_for_encoded_frames(Hailo15MediaPriv *priv,
+                                                        const std::vector<std::string> &sids,
+                                                        const std::map<std::string, uint64_t> &before,
+                                                        std::chrono::milliseconds timeout)
+{
+    const auto start = std::chrono::steady_clock::now();
+    std::vector<std::string> silent;
+    for (;;)
+    {
+        silent.clear();
+        {
+            std::lock_guard<std::recursive_mutex> lock(priv->mutex);
+            for (const auto &sid : sids)
+            {
+                if (priv->packets_out_by_stream[sid] == before.at(sid))
+                {
+                    silent.push_back(sid);
+                }
+            }
+        }
+        if (silent.empty() || std::chrono::steady_clock::now() - start >= timeout)
+        {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return silent;
+}
+
+/* OSD that a light-path geometry change removed from the live profile, kept so that it can be
+ * put back if the change fails and nothing else restores it (restore_dropped_osd()). */
+struct DroppedOsd
+{
+    std::map<std::string, config_stream_osd_t> overlays; /* per stream, as rescaled at the drop */
+    std::map<std::string, uint64_t> packets_at_drop;     /* its encoded packets when dropped */
+    /* The app's OSD changes to it, counted from just before the vendor call that drops them */
+    std::map<std::string, uint64_t> osd_seq_before_drop;
+};
+
+/* A light-path change dropped the OSD of a stream (see apply_frontend_stream_override), the
+ * change then failed and the full rebuild did not replace the pipeline - it gave up before
+ * tearing it down, as on a frontend-callback drain timeout or a failed stop_pipeline(). The
+ * pipeline keeps running without those overlays, and the app does not replay its OSD on a
+ * failed reconfigure, so they would stay missing until the next one or a restart. Put them
+ * back - only onto a stream that produced a frame since the drop: they were dropped because
+ * an OSD config applied to an encoder which has not negotiated the new size yet wedges it,
+ * and that holds here too. A stream that stays silent is left without its overlays. */
+static void restore_dropped_osd(Hailo15MediaPriv *priv, const DroppedOsd &dropped, const char *why)
+{
+    if (dropped.overlays.empty() || !priv->media_lib)
+    {
+        return;
+    }
+    if (priv->media_lib->get_pipeline_state() != media_library_pipeline_state_t::PIPELINE_STATE_RUNNING)
+    {
+        /* Torn down, or not brought back up: nothing is delivered that could need an overlay. */
+        HAL_LOG_INFO("hailo15_media: OSD dropped for a light-path change is not restored, the "
+                     "pipeline is not running (%s)",
+                     why);
+        return;
+    }
+    std::vector<std::string> sids;
+    for (const auto &kv : dropped.overlays)
+    {
+        sids.push_back(kv.first);
+    }
+    const auto silent = wait_for_encoded_frames(priv, sids, dropped.packets_at_drop, kOsdSettleTimeout);
+    std::vector<std::string> restored;
+    std::vector<std::string> app_changed; /* the app changed their OSD during the change */
+    media_library_return apply = MEDIA_LIBRARY_SUCCESS;
+    {
+        /* OSD discipline: fetch -> mutate -> apply under osd_state_mu, never with mutex. */
+        std::lock_guard<std::mutex> lock(priv->osd_state_mu);
+        auto prof_exp = priv->media_lib->get_current_profile();
+        if (!prof_exp)
+        {
+            HAL_LOG_WARNING("hailo15_media: OSD dropped for a light-path change is not restored, "
+                            "get_current_profile failed (%d)",
+                            static_cast<int>(prof_exp.error()));
+            return;
+        }
+        config_profile_t prof = prof_exp.value();
+        bool changed = false;
+        for (const auto &kv : dropped.overlays)
+        {
+            if (std::find(silent.begin(), silent.end(), kv.first) != silent.end())
+            {
+                continue;
+            }
+            const auto &ov = kv.second;
+            if (ov.image_overlays.empty() && ov.text_overlays.empty() &&
+                ov.datetime_overlays.empty())
+            {
+                continue; /* the stream had no overlays left by the time of the drop */
+            }
+            /* The app changed this stream's OSD through the OSD ops since the change
+             * began - a clear while the reconfigure was in progress, for instance. That
+             * request is the newer one: leave it. */
+            const auto seq_it = priv->osd_change_seq.find(kv.first);
+            const auto at_it = dropped.osd_seq_before_drop.find(kv.first);
+            if ((seq_it != priv->osd_change_seq.end() ? seq_it->second : 0) !=
+                (at_it != dropped.osd_seq_before_drop.end() ? at_it->second : 0))
+            {
+                app_changed.push_back(kv.first);
+                continue;
+            }
+            auto it = prof.encoded_output_streams.find(kv.first);
+            if (it == prof.encoded_output_streams.end())
+            {
+                continue;
+            }
+            auto &osd = it->second.osd;
+            if (!osd.image_overlays.empty() || !osd.text_overlays.empty() ||
+                !osd.datetime_overlays.empty())
+            {
+                continue; /* something already put overlays back */
+            }
+            osd = kv.second;
+            changed = true;
+            restored.push_back(kv.first);
+        }
+        if (changed)
+        {
+            apply = priv->media_lib->set_override_parameters(prof);
+            if (apply == MEDIA_LIBRARY_SUCCESS)
+            {
+                for (const auto &sid : restored)
+                {
+                    ++priv->osd_change_seq[sid];
+                }
+            }
+        }
+    }
+    auto join = [](const std::vector<std::string> &ids) {
+        std::string list;
+        for (const auto &sid : ids)
+        {
+            if (!list.empty())
+            {
+                list += ",";
+            }
+            list += sid;
+        }
+        return list;
+    };
+    if (!restored.empty())
+    {
+        if (apply == MEDIA_LIBRARY_SUCCESS)
+        {
+            HAL_LOG_INFO("hailo15_media: OSD dropped for a light-path change restored for '%s' (%s)",
+                         join(restored).c_str(), why);
+        }
+        else
+        {
+            HAL_LOG_WARNING("hailo15_media: OSD dropped for a light-path change could not be restored "
+                            "(%s): set_override_parameters failed (%d)",
+                            why, static_cast<int>(apply));
+        }
+    }
+    if (!silent.empty())
+    {
+        HAL_LOG_WARNING("hailo15_media: OSD dropped for a light-path change is left off '%s' (%s): "
+                        "no encoded frame since the drop",
+                        join(silent).c_str(), why);
+    }
+    if (!app_changed.empty())
+    {
+        HAL_LOG_INFO("hailo15_media: OSD dropped for a light-path change is not restored for '%s' "
+                     "(%s): the app changed its OSD during the change",
+                     join(app_changed).c_str(), why);
+    }
+}
+
+/* Apply a resolution/framerate reconfigure through the light in-place
+ * set_override_parameters() path, bypassing the ~5-6s full MediaLibrary
+ * destroy/recreate. Eligible for RUNNING pipelines — the vendor's internal
+ * stop/start drains dataflow threads; see reconfigure_is_light_eligible.
  *
  * apply_frontend_stream_override() suspends encoder feeding across
  * set_override_parameters(), which mitigates the VCEnc -3 stride stall that
- * encoder_input_layout_changed() otherwise guards against with a full reinit — so a
- * framerate-only change can be applied without the heavy recreate.
+ * encoder_input_layout_changed() otherwise guards against with a full reinit.
  *
- * Eligibility is reconfigure_is_fps_only(prev_p, p): the delta must be
- * framerate only. codec / bitrate / gop / resolution deltas are not applied
- * here and must take the heavy reinit.
+ * Eligibility is reconfigure_is_light_eligible(prev_p, p) AND
+ * ml_stream_restart_required(prev_p, p) AND light_path_every_step_restarts():
+ * resolution and framerate deltas ARE eligible only when the vendor's
+ * set_override_parameters handles them with its internal stop/start (~1-2s vs
+ * ~5-6s for full reinit). When the stream being changed leaves a resolution
+ * another stream still uses, that predicate stays false and the vendor would
+ * reconfigure the LIVE encoder instead - refused here, the caller takes the
+ * full reinit (2026-11-27 VCEnc -3 black screens). The entries are applied one
+ * vendor call at a time, so the restart predicate must hold for each of them
+ * and not only for prev_p -> p as a whole. Codec and bitrate/GOP deltas are
+ * NOT eligible (codec is fake-success on medialib 1.13; bitrate/GOP go through
+ * the existing in-place path).
+ *
+ * Safety: feeds are suspended for ALL streams before the loop and resumed
+ * by FeedResumeGuard on every exit path. A 5s cooldown paces repeated
+ * attempts. Dimension read-back verification catches silent failures.
+ *
+ * Frame-rate deltas are not eligible - reconfigure_is_light_eligible()
+ * refuses them - and take the full reinit, as in override_stream_params().
  *
  * Returns HAL_OK with attempted=false when ineligible (caller takes the heavy path),
  * HAL_OK with attempted=true on success, or non-OK with attempted=true on an apply
  * failure (caller falls back to the heavy reinit). On success stored_config_json is
  * regenerated to stay authoritative, mirroring reinit_media_library_on_stream_change.
- * OSD/privacy-mask geometry is rescaled, but the OSD blender is not fully re-pushed
- * (only the privacy-mask blender is); a later full reinit refreshes OSD fonts/lines. */
+ *
+ * OSD: the privacy mask is rescaled with the stream, but the overlays of a stream whose
+ * geometry changes are dropped from the profile for the change (carrying them wedges the
+ * encoder on medialib 1.13 - see apply_frontend_stream_override). The feeds are then resumed
+ * and, for every such stream, this returns only after it produced a frame at the new size,
+ * so the app's OSD replay that follows the reconfigure lands on an encoder that has already
+ * negotiated the new geometry.
+ *
+ * `dropped` receives what was removed, per stream; the caller puts it back if the change
+ * fails and the full rebuild leaves the pipeline running (restore_dropped_osd()). */
 static int try_light_reconfigure(HalMediaContext *hm, Hailo15MediaPriv *priv,
                                  const config_profile_t &prev_p,
                                  const config_profile_t &p,
-                                 const HalPipelineReconfig *reconfig, bool &attempted)
+                                 const HalPipelineReconfig *reconfig, bool &attempted,
+                                 DroppedOsd &dropped)
 {
     attempted = false;
-    if (!reconfigure_is_fps_only(prev_p, p))
+    if (!reconfigure_is_light_eligible(prev_p, p))
     {
+        HAL_LOG_INFO("hailo15_media: light path not eligible (codec, bitrate, GOP or frame-rate "
+                     "delta, or a stream was added or removed) — heavy path instead");
         return HAL_OK; /* codec/bitrate/gop changed — caller takes the heavy path */
+    }
+
+    /* Caller invariant, enforced here: the vendor only stop/starts the
+     * pipeline when MediaLibrary::stream_restart_required() fires. Without
+     * that restart this path is update_stride() on a running encoder - the
+     * VCEnc -3 garbage-stream failure. Never run it in that state. */
+    if (!ml_stream_restart_required(prev_p, p))
+    {
+        HAL_LOG_INFO("hailo15_media: light path refused: the vendor would not restart the "
+                     "pipeline for this change — heavy path instead");
+        return HAL_OK; /* not attempted; caller takes the heavy path */
+    }
+
+    /* Same invariant per entry: the loop below applies the entries one vendor
+     * call at a time, and the vendor decides restart-vs-apply on each call. A
+     * request can restart as a whole and still hold a step that would not. */
+    std::string restartless_stream;
+    uint32_t restartless_step = 0;
+    if (!light_path_every_step_restarts(prev_p, reconfig, restartless_stream, restartless_step))
+    {
+        HAL_LOG_INFO("hailo15_media: light path refused: entry %u (stream '%s') would be applied "
+                     "without a vendor restart — heavy path instead",
+                     restartless_step, restartless_stream.c_str());
+        return HAL_OK; /* not attempted; caller takes the heavy path */
+    }
+
+    /* Cooldown: the vendor's internal stop/start leaves dataflow threads
+     * recovering for a few seconds. A second light-path call inside that
+     * window races the straggler threads — the 2026-11-06 rapid-switch
+     * SEGV. Fall back to full reinit (which fully drains everything) if
+     * the previous light path completed less than 5 seconds ago. */
+    {
+        constexpr auto kLightPathCooldown = std::chrono::seconds(5);
+        const auto since = std::chrono::steady_clock::now() - priv->last_light_reconfigure_at;
+        if (since < kLightPathCooldown)
+        {
+            HAL_LOG_INFO("hailo15_media: light-path cooldown (%lldms since previous; "
+                         "min %lldms) — taking full reinit for safety",
+                         (long long)std::chrono::duration_cast<std::chrono::milliseconds>(since).count(),
+                         (long long)std::chrono::duration_cast<std::chrono::milliseconds>(kLightPathCooldown).count());
+            return HAL_OK; /* not attempted; caller takes the heavy path */
+        }
     }
 
     attempted = true;
     const auto t0 = std::chrono::steady_clock::now();
+
+    /* Arm the cooldown at ATTEMPT time, not success time (audit N3): a
+     * failed light path still performs vendor stop/start cycles; without
+     * this, a client retry loop can re-enter the vendor restart path with
+     * no pacing even though every attempt fails. */
+    priv->last_light_reconfigure_at = t0;
+
+    /* Suspend ALL stream feeds for the entire light-path window.
+     *
+     * Each per-stream apply_frontend_stream_override calls the vendor's
+     * set_override_parameters, which for resolution deltas takes the
+     * restart level (stop_pipeline → apply → start_pipeline). That stop
+     * affects the ENTIRE pipeline, not just the stream being changed —
+     * so a stream whose feed was already resumed by a previous loop
+     * iteration is live during the next iteration's stop/start window.
+     * On rapid UI switching (3 reconfigures in 6 seconds observed) this
+     * raced a dataflow thread mid-teardown and produced a SEGV. Suspending
+     * every feed up front and resuming only after ALL vendor calls (and
+     * the read-back verify) complete closes the window. */
+    std::vector<std::string> suspended_by_this_call;
+    {
+        std::lock_guard<std::recursive_mutex> lock(priv->mutex);
+        for (const auto &sid : priv->frontend_stream_ids)
+        {
+            priv->encoder_feed_suspended[sid] = true;
+            suspended_by_this_call.push_back(sid);
+        }
+    }
+
+    /* RAII: resume ONLY the feeds this invocation suspended (audit N9 —
+     * clearing every entry would prematurely resume a stream suspended
+     * by a concurrent standalone apply_frontend_stream_override from the
+     * video API). Without this guard, an early return leaves every stream
+     * permanently suspended — the "silent black screen" signature. */
+    struct FeedResumeGuard
+    {
+        Hailo15MediaPriv *priv_;
+        const std::vector<std::string> *sids_;
+        bool armed_{true};
+        FeedResumeGuard(Hailo15MediaPriv *p, const std::vector<std::string> *sids)
+            : priv_(p), sids_(sids) {}
+        /* Resume now instead of at scope exit (idempotent). */
+        void release()
+        {
+            if (!armed_)
+            {
+                return;
+            }
+            armed_ = false;
+            std::lock_guard<std::recursive_mutex> lock(priv_->mutex);
+            for (const auto &sid : *sids_)
+            {
+                priv_->encoder_feed_suspended[sid] = false;
+            }
+        }
+        ~FeedResumeGuard()
+        {
+            release();
+        }
+    } feed_guard(priv, &suspended_by_this_call);
+
+    /* Streams that change geometry under an OSD. Their overlays are dropped for the
+     * change (apply_frontend_stream_override), and once the vendor calls are done the feeds
+     * are resumed and this function returns only after each of them produced a frame at the
+     * new size: until then the encoder still has the OLD frame size negotiated and resolves
+     * any OSD config applied to it against that (the wedge described there). The app replays
+     * its OSD right after the reconfigure, so the order is what keeps the replay safe. */
+    std::vector<std::string> osd_streams;
+    {
+        const auto old_map = prev_p.to_encoder_config_map();
+        for (uint32_t i = 0; i < reconfig->stream_count; i++)
+        {
+            const HalPipelineStreamConfig &sc = reconfig->streams[i];
+            const std::string sid(sc.stream_id);
+            const uint32_t w = (sc.encoder_width > 0U) ? sc.encoder_width : sc.input_width;
+            const uint32_t h = (sc.encoder_height > 0U) ? sc.encoder_height : sc.input_height;
+            const auto old_it = old_map.find(sid);
+            const auto eos_it = prev_p.encoded_output_streams.find(sid);
+            if (w == 0U || h == 0U || old_it == old_map.end() ||
+                eos_it == prev_p.encoded_output_streams.end())
+            {
+                continue;
+            }
+            const auto *old_enc = std::get_if<hailo_encoder_config_t>(&old_it->second);
+            if (!old_enc || (old_enc->input_stream.width == w && old_enc->input_stream.height == h))
+            {
+                continue;
+            }
+            const auto &osd = eos_it->second.osd;
+            if (!osd.text_overlays.empty() || !osd.datetime_overlays.empty() ||
+                !osd.image_overlays.empty())
+            {
+                osd_streams.push_back(sid);
+            }
+        }
+    }
+
     for (uint32_t i = 0; i < reconfig->stream_count; i++)
     {
         const HalPipelineStreamConfig &sc = reconfig->streams[i];
@@ -6663,8 +7372,35 @@ static int try_light_reconfigure(HalMediaContext *hm, Hailo15MediaPriv *priv,
         }
         HAL_LOG_INFO("hailo15_media: reconfigure_pipeline: light path stream '%s' -> %ux%u@%u",
                      sid.c_str(), w, h, f);
+        /* Only a stream about to lose its overlays hands them back: the vendor call has
+         * committed them to the live profile by the time it returns. */
+        config_stream_osd_t dropped_now;
+        const bool osd_expected =
+            res.has_value() &&
+            std::find(osd_streams.begin(), osd_streams.end(), sid) != osd_streams.end();
+        /* The app's OSD changes to the stream count from here, before the vendor call:
+         * whatever it does to them before a failed change is restored is the newer request
+         * (restore_dropped_osd). Read under the lock the OSD ops keep their count with. */
+        uint64_t osd_seq = 0;
+        if (osd_expected)
+        {
+            std::lock_guard<std::mutex> osd_lock(priv->osd_state_mu);
+            osd_seq = priv->osd_change_seq[sid];
+        }
         const int r = hailo15::video_ml::apply_frontend_stream_override(
-            priv->media_lib, sid, res, fps, std::nullopt, std::nullopt, priv);
+            priv->media_lib, sid, res, fps, std::nullopt, std::nullopt, priv,
+            /*keep_suspended=*/true,
+            /*clear_osd_on_geometry_change=*/res.has_value(),
+            osd_expected ? &dropped_now : nullptr);
+        /* Kept whatever the call returned: it hands them back before it applies the
+         * change, so a call that fails may have dropped them already. */
+        if (osd_expected)
+        {
+            std::lock_guard<std::recursive_mutex> lock(priv->mutex);
+            dropped.overlays[sid] = dropped_now;
+            dropped.packets_at_drop[sid] = priv->packets_out_by_stream[sid];
+            dropped.osd_seq_before_drop[sid] = osd_seq;
+        }
         if (r != HAL_OK)
         {
             HAL_LOG_WARNING("hailo15_media: reconfigure_pipeline: light path stream '%s' failed (%d), falling back to full reinit",
@@ -6682,6 +7418,116 @@ static int try_light_reconfigure(HalMediaContext *hm, Hailo15MediaPriv *priv,
         priv->stored_config_json = new_json;
     }
     hailo15::video_ml::refresh_all_context_configs(priv, hm);
+
+    /* Read-back verification (the insurance the old light path lacked):
+     *
+     * The 2026-10-13 codec-flip fake-success proved set_override_parameters
+     * can return SUCCESS while silently not applying the change. The codec
+     * exclusion above narrows that hole, but a residual risk remains for
+     * resolution deltas on medialib 1.13 (VCEnc update_stride -3 is logged
+     * and swallowed as SUCCESS). Verify per-stream dims/framerate from the
+     * live profile; mismatch → return error so the caller falls back to the
+     * full reinit below. */
+    {
+        auto verify_exp = priv->media_lib->get_current_profile();
+        if (!verify_exp)
+        {
+            HAL_LOG_WARNING("hailo15_media: light-path verify: get_current_profile failed — "
+                            "cannot confirm; falling back to full reinit for safety");
+            return HAL_ERROR;
+        }
+        const auto verify_p = verify_exp.value();
+        const auto verify_map = verify_p.to_encoder_config_map();
+        bool verified = true;
+        for (uint32_t i = 0; i < reconfig->stream_count && verified; i++)
+        {
+            const HalPipelineStreamConfig &sc = reconfig->streams[i];
+            const std::string sid(sc.stream_id);
+            auto vit = verify_map.find(sid);
+            if (vit == verify_map.end()) { verified = false; break; }
+
+            const auto *vh = std::get_if<hailo_encoder_config_t>(&vit->second);
+            if (!vh) continue;
+
+            const uint32_t want_w = (sc.encoder_width > 0U) ? sc.encoder_width : sc.input_width;
+            const uint32_t want_h = (sc.encoder_height > 0U) ? sc.encoder_height : sc.input_height;
+
+            /* Dimensions only. Framerate is deliberately NOT verified here:
+             * apply_frontend_stream_override writes fps into the frontend
+             * resolutions, but the vendor does not mirror it into
+             * encoder input_stream.framerate — checking that field would
+             * spuriously fail every fps-only light reconfigure (audit H2).
+             * Dimension changes are the high-stakes silent-failure mode
+             * (VCEnc stride mismatch); fps is self-evident in the output
+             * stream cadence. */
+            if (want_w > 0 && vh->input_stream.width != want_w) verified = false;
+            if (want_h > 0 && vh->input_stream.height != want_h) verified = false;
+
+            if (!verified)
+            {
+                HAL_LOG_WARNING("hailo15_media: light-path verify MISMATCH for '%s': "
+                                "got %ux%u, requested %ux%u — falling back to full reinit",
+                                sid.c_str(),
+                                vh->input_stream.width, vh->input_stream.height,
+                                want_w, want_h);
+            }
+        }
+        if (!verified)
+        {
+            return HAL_ERROR; /* caller takes the full reinit below */
+        }
+    }
+
+    if (!osd_streams.empty())
+    {
+        /* Resume the feeds now and wait for the first frame of every stream that lost its
+         * overlays (see the comment at osd_streams). Bounded: a stream that stays silent is
+         * logged and left to the caller's own feed-stall handling. */
+        std::map<std::string, uint64_t> packets_before;
+        {
+            std::lock_guard<std::recursive_mutex> lock(priv->mutex);
+            for (const auto &sid : osd_streams)
+            {
+                packets_before[sid] = priv->packets_out_by_stream[sid];
+            }
+        }
+        feed_guard.release();
+        const auto settle_start = std::chrono::steady_clock::now();
+        const auto silent = wait_for_encoded_frames(priv, osd_streams, packets_before, kOsdSettleTimeout);
+        const auto waited_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   std::chrono::steady_clock::now() - settle_start).count();
+        if (silent.empty())
+        {
+            HAL_LOG_INFO("hailo15_media: light path: OSD dropped for the geometry change of %zu stream(s); "
+                         "waited %lldms for their first frame at the new size",
+                         osd_streams.size(), static_cast<long long>(waited_ms));
+        }
+        else
+        {
+            std::string list;
+            for (const auto &sid : silent)
+            {
+                if (!list.empty())
+                {
+                    list += ",";
+                }
+                list += sid;
+            }
+            HAL_LOG_WARNING("hailo15_media: light path: no encoded frame within %lldms from '%s' after its "
+                            "geometry change; returning anyway (its OSD is re-applied unverified)",
+                            static_cast<long long>(waited_ms), list.c_str());
+        }
+        /* Frames are flowing now, so the app's first steps after this returns would
+         * race them; see kFrontendHoldAfterSettle. A callback that is still running
+         * after the drain means the quiet start cannot be given: fail here, the caller
+         * takes the full rebuild, which has its own drain. */
+        if (!hold_frontend_callbacks(priv, kFrontendHoldAfterSettle))
+        {
+            HAL_LOG_WARNING("hailo15_media: light path: failing after the geometry change so the "
+                            "caller takes the full reinit");
+            return HAL_ERR_TIMEOUT;
+        }
+    }
 
     HAL_LOG_INFO("[TIMING] reconfigure: light-path=%lldms (skipped full reinit)",
                  std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -6796,28 +7642,47 @@ static int hailo15_media_reconfigure_pipeline(void *media_ctx, const HalPipeline
 
     HAL_LOG_INFO("hailo15_media: reconfigure_pipeline: applying %u stream overrides", reconfig->stream_count);
 
-    /* set_override_parameters() on a RUNNING pipeline is unsound: it mutates
-     * encoder/scaler/pool state in place while GStreamer dataflow threads are
-     * live. Two crash families died in pthread_mutex_lock on freed memory
-     * inside this window — the frontend bridge recursive_mutex (on_new_sample
-     * straggler) and, per a field-device core dump captured 2026-09-29, the
-     * queue src-pad tasks themselves (queuesink0/queuesink2 faulting on a
-     * freed shared object, libc pthread_mutex_lock+0x14). A reconfigure of a
-     * running pipeline therefore ALWAYS takes the full destroy+recreate,
-     * which drains bridge callbacks and rebuilds every pad under a stopped
-     * pipeline. The in-place path stays eligible only for a STOPPED pipeline
-     * (no dataflow threads to race) — full_reinit_required is forced true
-     * whenever the pipeline is running. */
+    /* The light path delegates to the vendor's set_override_parameters(),
+     * which internally decides restart-vs-pause-vs-apply. For resolution
+     * deltas it takes the restart level (stop_pipeline → apply → start),
+     * draining all dataflow threads before touching state — the safety the
+     * old HAL light path lacked. Running pipelines are therefore eligible.
+     *
+     * That restart happens ONLY when MediaLibrary::stream_restart_required()
+     * is true (mirrored by ml_stream_restart_required), and that predicate
+     * matches output resolutions by DIMENSIONS, not by stream id. When the
+     * stream being changed leaves a resolution another stream still uses
+     * (main 1280x720 -> anything else while sub stays 1280x720), every
+     * previous row still finds a dimension-equal row, the predicate stays
+     * false and the vendor keeps the pipeline RUNNING - medialib 1.13.0 logs
+     * "Recreating encoders due to profile change" with no "Restarting
+     * pipeline". The live HEVC instance then rejects the new geometry in
+     * update_stride() (VCEncSetPreProcessing "Invalid cropping values", error
+     * -3) AFTER set_override_parameters() already returned SUCCESS: the
+     * read-back verify passes, the stream emits constant-size garbage packets
+     * until the process restarts, and the next stop of that encoder
+     * double-frees inside VCEncRelease (SIGABRT). Measured on a bench unit
+     * 2026-11-27: all 8 such switches lost the stream, and 4 of the 6
+     * operations that followed crashed the daemon.
+     *
+     * So the light path additionally requires vendor_restarts: an encoder
+     * layout change with no vendor restart goes straight to the full reinit,
+     * which applies the geometry at encoder creation. It also requires
+     * every_step_restarts: the light path applies the entries one vendor call
+     * at a time and the vendor re-evaluates the predicate on each call, so a
+     * request can restart as a whole and still hold an entry it would apply
+     * in place (see light_path_every_step_restarts).
+     *
+     * Only layout-level changes (stream add/remove) and full_reinit_required
+     * conditions outside the light path's scope still go heavy. */
     const bool pipeline_running = priv->media_lib->get_pipeline_state() ==
         media_library_pipeline_state_t::PIPELINE_STATE_RUNNING;
-    const bool full_reinit_required = pipeline_running ||
-        ml_stream_restart_required(prev_p, p) || encoder_input_layout_changed(prev_p, p);
+    (void)pipeline_running; /* observed in the log below; gate no longer blocks on it */
+    const bool vendor_restarts = ml_stream_restart_required(prev_p, p);
+    const bool full_reinit_required =
+        vendor_restarts || encoder_input_layout_changed(prev_p, p);
     if (full_reinit_required)
     {
-        /* The light set_override_parameters() path is eligible only when the
-         * pipeline is STOPPED (see full_reinit_required above) and the stream
-         * set is unchanged; any light failure falls back to the heavy reinit
-         * below. */
         /* Layout add/remove: the in-place profile `p` was derived from the live
          * pipeline, so streams absent from (or missing in) the reconfig leave the
          * encoder set unchanged in p — the light path can only retune existing
@@ -6834,10 +7699,34 @@ static int hailo15_media_reconfigure_pipeline(void *media_ctx, const HalPipeline
             live_ids.insert(kv.first);
         }
         const bool same_stream_set = (requested_ids == live_ids);
+        /* Restart-less layout change = the live update_stride path; never
+         * light (see the vendor_restarts note above). The predicate is also
+         * evaluated per entry: the light path applies the entries one vendor
+         * call at a time, so the request restarting as a whole is not enough. */
+        std::string restartless_stream;
+        uint32_t restartless_step = 0;
+        const bool every_step_restarts =
+            light_path_every_step_restarts(prev_p, reconfig, restartless_stream, restartless_step);
+        const bool light_path_safe = same_stream_set && vendor_restarts && every_step_restarts;
         bool light_attempted = false;
-        const int light_rc = (same_stream_set && !pipeline_running)
-                                 ? try_light_reconfigure(hm, priv, prev_p, p, reconfig, light_attempted)
-                                 : HAL_OK; /* running pipeline or encoder set change — heavy path below */
+        HAL_LOG_INFO("hailo15_media: reconfigure_pipeline: pipeline_running=%d, "
+                     "same_stream_set=%d, vendor_restarts=%d, every_step_restarts=%d — %s",
+                     pipeline_running ? 1 : 0, same_stream_set ? 1 : 0, vendor_restarts ? 1 : 0,
+                     every_step_restarts ? 1 : 0,
+                     !same_stream_set ? "encoder set change, heavy path"
+                                      : !vendor_restarts ? "encoder layout change without vendor restart, full reinit"
+                                                         : (!every_step_restarts ? "an entry would be applied without a vendor restart, full reinit"
+                                                                                 : "light-path eligible"));
+        if (same_stream_set && vendor_restarts && !every_step_restarts)
+        {
+            HAL_LOG_INFO("hailo15_media: reconfigure_pipeline: entry %u (stream '%s') would be "
+                         "applied without a vendor restart, full reinit",
+                         restartless_step, restartless_stream.c_str());
+        }
+        DroppedOsd dropped_osd;
+        const int light_rc = light_path_safe
+                                 ? try_light_reconfigure(hm, priv, prev_p, p, reconfig, light_attempted, dropped_osd)
+                                 : HAL_OK; /* not attempted — heavy path below */
         if (light_attempted && light_rc == HAL_OK)
         {
             HAL_LOG_INFO("hailo15_media: reconfigure_pipeline: light-path success (%u streams)", reconfig->stream_count);
@@ -6851,12 +7740,18 @@ static int hailo15_media_reconfigure_pipeline(void *media_ctx, const HalPipeline
         if (new_json.empty())
         {
             HAL_LOG_ERROR("hailo15_media: reconfigure_pipeline: failed to generate new config JSON");
+            restore_dropped_osd(priv, dropped_osd, "the new config could not be generated");
             return HAL_ERROR;
         }
         int rc = reinit_media_library_on_stream_change(hm, priv, new_json, true);
         if (rc == HAL_OK)
         {
             HAL_LOG_INFO("hailo15_media: reconfigure_pipeline: reinit success (%u streams)", reconfig->stream_count);
+        }
+        else
+        {
+            /* The rebuild replaced nothing if it gave up early; see restore_dropped_osd(). */
+            restore_dropped_osd(priv, dropped_osd, "the full rebuild failed");
         }
         return rc;
     }
@@ -7351,6 +8246,8 @@ HalMediaOps HAL_MEDIA_OPS = {
     .subscribe_motion = hailo15_media_subscribe_motion,
     .unsubscribe_motion = hailo15_media_unsubscribe_motion,
     .get_codec_names = hailo15_media_get_codec_names,
+    .force_rebuild = hailo15_media_force_rebuild,
+    .get_feed_health = hailo15_media_get_feed_health,
 };
 
 } // extern "C"
@@ -7367,9 +8264,12 @@ HalMediaOps HAL_MEDIA_OPS = {
  * just-added stream).  HAL layout stayed frozen while the daemon config
  * churned around it: the "zombie sub" and crossed-dims defects.  Re-sync
  * here so overrides describe exactly the target layout before patch_json
- * builds the new config.  Injected entries carry dims/framerate only; codec/
- * bitrate/gop stay absent so apply_encoder_overrides' >0/.empty() guards
- * keep the template encoder defaults.
+ * builds the new config.  Both the stream SET and each entry's VALUES are
+ * synced: an entry that is already present takes the target's dims/framerate
+ * and, for Hailo encoders, codec/bitrate/gop - only fields the entry already
+ * carries; absent fields stay absent, so apply_encoder_overrides' >0/.empty()
+ * guards keep skipping them.  A missing entry is injected with all of them.
+ * Syncing the set alone let a stale entry revert a stream changed at runtime.
  */
 static void sync_encoder_overrides_with_layout(Hailo15MediaPriv *priv, const config_profile_t &target)
 {
@@ -7406,24 +8306,17 @@ static void sync_encoder_overrides_with_layout(Hailo15MediaPriv *priv, const con
         ++it;
     }
 
-    /* Add entries for target streams missing from overrides, using the
-     * target's destination resolution so Pass 2 injects them with the
-     * requested geometry. */
-    for (const auto &sid : target_ids)
-    {
-        bool have = false;
-        for (const auto &e : ov)
-        {
-            if (e.value("stream_id", "") == sid)
-            {
-                have = true;
-                break;
-            }
-        }
-        if (have)
-        {
-            continue;
-        }
+    /* Per-stream values taken from the target (live) profile: destination
+     * geometry from the frontend row - config dims are landscape regardless of
+     * the rotation angle, medialib swaps internally - rate and codec from the
+     * encoder config. */
+    struct TargetParams {
+        uint32_t width = 0, height = 0, framerate = 0;
+        uint32_t bitrate = 0, gop = 0;
+        std::string codec;
+        bool hailo_encoder = false;
+    };
+    auto target_params = [&target](const std::string &sid) -> std::optional<TargetParams> {
         const output_resolution_t *res = nullptr;
         for (const auto &r : target.application_settings.application_input_streams.resolutions)
         {
@@ -7435,13 +8328,91 @@ static void sync_encoder_overrides_with_layout(Hailo15MediaPriv *priv, const con
         }
         if (!res || res->dimensions.destination_width == 0 || res->dimensions.destination_height == 0)
         {
+            return std::nullopt;
+        }
+        TargetParams tp;
+        tp.width = res->dimensions.destination_width;
+        tp.height = res->dimensions.destination_height;
+        tp.framerate = res->framerate;
+        const auto enc_it = target.encoded_output_streams.find(sid);
+        if (enc_it != target.encoded_output_streams.end())
+        {
+            std::visit([&tp](const auto &e) {
+                using T = std::decay_t<decltype(e)>;
+                if constexpr (std::is_same_v<T, hailo_encoder_config_t>)
+                {
+                    tp.bitrate = e.rate_control.bitrate.target_bitrate;
+                    tp.gop = e.rate_control.intra_pic_rate;
+                    tp.codec = (e.output_stream.codec == CODEC_TYPE_HEVC) ? "h265" : "h264";
+                    tp.hailo_encoder = true;
+                }
+            }, enc_it->second.encoding);
+        }
+        return tp;
+    };
+
+    /* Add entries for target streams missing from overrides, using the
+     * target's destination resolution so Pass 2 injects them with the
+     * requested geometry. */
+    for (const auto &sid : target_ids)
+    {
+        json *existing = nullptr;
+        for (auto &e : ov)
+        {
+            if (e.value("stream_id", "") == sid)
+            {
+                existing = &e;
+                break;
+            }
+        }
+        const auto tp = target_params(sid);
+        if (!tp)
+        {
+            continue;
+        }
+        if (existing)
+        {
+            /* Refresh an EXISTING entry to the target's values, not only its
+             * presence. The list is authored once at HAL init from the daemon
+             * config; a resolution/codec/bitrate/gop change made at runtime
+             * goes through reconfigure_pipeline / override_stream_params,
+             * neither of which touches it. apply_encoder_overrides() runs on
+             * EVERY layout reinit with these entries as the source of truth,
+             * so a stale entry silently reverted the stream to its boot-time
+             * geometry/rate/codec on the next stream add/remove or forced
+             * rebuild (measured on a bench unit 2026-11-27: main 1920x1080 ->
+             * 960x540 on RemoveStream of an unrelated stream). */
+            const bool before = changed;
+            auto refresh = [&](const char *key, auto value) {
+                if (existing->value(key, value) != value)
+                {
+                    (*existing)[key] = value;
+                    changed = true;
+                }
+            };
+            refresh("width", tp->width);
+            refresh("height", tp->height);
+            if (tp->framerate > 0) refresh("framerate", tp->framerate);
+            if (tp->hailo_encoder)
+            {
+                refresh("codec", tp->codec);
+                if (tp->bitrate > 0) refresh("bitrate", tp->bitrate);
+                if (tp->gop > 0) refresh("gop", tp->gop);
+            }
+            if (changed != before)
+            {
+                HAL_LOG_INFO("hailo15_media: encoder_override sync: refreshed entry '%s' to "
+                             "%ux%u@%u %s %ubps gop%u",
+                             sid.c_str(), tp->width, tp->height, tp->framerate,
+                             tp->hailo_encoder ? tp->codec.c_str() : "-", tp->bitrate, tp->gop);
+            }
             continue;
         }
         json entry;
         entry["stream_id"] = sid;
-        entry["width"] = res->dimensions.destination_width;
-        entry["height"] = res->dimensions.destination_height;
-        entry["framerate"] = res->framerate;
+        entry["width"] = tp->width;
+        entry["height"] = tp->height;
+        entry["framerate"] = tp->framerate;
         /* Carry the target's rate/codec too. A dims-only entry leaves the
          * stream's bitrate/gop unprotected on every later reinit that goes
          * through the inject path (the stored JSON may still lack the stream),
@@ -7471,8 +8442,7 @@ static void sync_encoder_overrides_with_layout(Hailo15MediaPriv *priv, const con
         }
         ov.push_back(entry);
         HAL_LOG_INFO("hailo15_media: encoder_override sync: added entry '%s' %ux%u@%u",
-                     sid.c_str(), res->dimensions.destination_width,
-                     res->dimensions.destination_height, res->framerate);
+                     sid.c_str(), tp->width, tp->height, tp->framerate);
         changed = true;
     }
 
@@ -7505,6 +8475,37 @@ static int reinit_media_library_on_layout_change(HalMediaContext *hm,
     // (e.g. sink0=1920x1080 vs vendor default 3840x2160).  Without this, existing
     // encoder dimensions revert to vendor defaults after reinit.
     return reinit_media_library_on_stream_change(hm, priv, patched_json, false);
+}
+
+static int hailo15_media_force_rebuild(void *media_ctx, const char *reason)
+{
+    auto *hm = static_cast<HalMediaContext *>(media_ctx);
+    auto *priv = hailo15_media_priv_from_hal(media_ctx);
+    if (!hm || !priv || !priv->media_lib)
+    {
+        return HAL_ERR_INVALID_ARG;
+    }
+
+    HAL_LOG_INFO("hailo15_media: force_rebuild [%s]: caller-requested full destroy+recreate",
+                 reason ? reason : "?");
+
+    /* Do NOT hold priv->mutex here: the reinit path's first step drains
+     * in-flight frontend callbacks, and those callbacks take priv->mutex
+     * inside their locked sections — holding it across the drain deadlocks
+     * (observed as a 3s drain timeout, err -2810, and a half-quiesced
+     * pipeline). Every sibling caller (switch/reconfigure) also enters the
+     * reinit lock-free. Serialization against sibling layout ops is the
+     * daemon caller's job: the stall monitor invokes this while holding all
+     * four of its op mutexes, so concurrent RPC reconfigures queue behind. */
+
+    auto prof_exp = priv->media_lib->get_current_profile();
+    if (!prof_exp)
+    {
+        HAL_LOG_ERROR("hailo15_media: force_rebuild: get_current_profile failed");
+        return HAL_ERROR;
+    }
+    return reinit_media_library_on_layout_change(hm, priv, prof_exp.value(),
+                                                 reason ? reason : "force");
 }
 
 void *hailo15_buffer_priv_create(HailoMediaLibraryBufferPtr buf)

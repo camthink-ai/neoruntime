@@ -4,6 +4,7 @@
  */
 
 #include "../include/frame_watchdog.h"
+#include <algorithm>
 #include <unordered_map>
 #include <vector>
 
@@ -51,8 +52,36 @@ void FrameWatchdog::untrack(uint64_t frame_id) {
     tracked_.erase(frame_id);
 }
 
+bool FrameWatchdog::mark_in_use(uint64_t frame_id) {
+    std::lock_guard<std::mutex> lock(mu_);
+    auto it = tracked_.find(frame_id);
+    if (it == tracked_.end()) return false;
+    it->second.in_use++;
+    return true;
+}
+
+void FrameWatchdog::clear_in_use(uint64_t frame_id) {
+    std::lock_guard<std::mutex> lock(mu_);
+    auto it = tracked_.find(frame_id);
+    if (it != tracked_.end() && it->second.in_use > 0) it->second.in_use--;
+}
+
 WatchdogStats FrameWatchdog::get_stats() const {
-    return stats_;
+    std::lock_guard<std::mutex> lock(mu_);
+    WatchdogStats out = stats_;
+    const auto now = std::chrono::steady_clock::now();
+    out.tracked_frames = tracked_.size();
+    for (const auto& [frame_id, tracked] : tracked_) {
+        (void)frame_id;
+        if (tracked.in_use > 0) ++out.in_use_frames;
+        const auto age = std::chrono::duration_cast<std::chrono::milliseconds>(
+            now - tracked.lend_time).count();
+        if (age > 0) {
+            out.oldest_held_ms = std::max(out.oldest_held_ms,
+                static_cast<uint64_t>(age));
+        }
+    }
+    return out;
 }
 
 void FrameWatchdog::scan_loop() {
@@ -68,13 +97,25 @@ void FrameWatchdog::scan_loop() {
                 auto elapsed = std::chrono::duration_cast<
                     std::chrono::milliseconds>(now - tf.lend_time);
 
-                if (elapsed >= config_.frame_timeout) {
-                    HAL_LOG_ERROR("Watchdog: Frame %lu held %ldms, force reclaim",
-                                 fid, elapsed.count());
+                /* In-use frames carry the buffer of an unfinished async
+                 * device job: their deadline is the (much longer) hard cap,
+                 * not the normal frame timeout — unless the exemption is
+                 * disabled, in which case they age like any other frame. */
+                const bool in_use_capped =
+                    tf.in_use > 0 && config_.in_use_timeout.count() > 0;
+                const auto deadline = in_use_capped ? config_.in_use_timeout
+                                                    : config_.frame_timeout;
+
+                if (elapsed >= deadline) {
+                    HAL_LOG_ERROR("Watchdog: Frame %lu held %ldms%s, force reclaim",
+                                 fid, elapsed.count(),
+                                 in_use_capped ? " (hw-in-use cap)" : "");
                     to_reclaim.push_back(fid);
+                    if (in_use_capped) stats_.total_in_use_reclaimed++;
                 } else if (elapsed >= config_.warn_threshold) {
-                    HAL_LOG_WARNING("Watchdog: Frame %lu held %ldms",
-                                   fid, elapsed.count());
+                    HAL_LOG_WARNING("Watchdog: Frame %lu held %ldms%s",
+                                   fid, elapsed.count(),
+                                   tf.in_use > 0 ? " (hw-in-use)" : "");
                     stats_.total_warnings++;
                 }
             }

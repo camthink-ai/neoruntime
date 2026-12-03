@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/containerd/containerd/errdefs"
 	"github.com/containerd/containerd/namespaces"
 	"github.com/glebarez/sqlite"
 	"google.golang.org/grpc"
@@ -35,6 +36,7 @@ import (
 	"aipc/platform/app-manager/proto"
 	"aipc/platform/app-manager/registry"
 	"aipc/platform/app-manager/security"
+	"aipc/platform/app-manager/stopbudget"
 	"aipc/platform/common/constants"
 	"aipc/platform/common/logger"
 	"aipc/platform/common/socket"
@@ -514,6 +516,12 @@ func (s *AppManagerServer) InstallApp(ctx context.Context, req *proto.InstallReq
 	var oldWebURL string
 	var oldRestartCount int
 	var oldInstalledAt time.Time
+	var savedImageSource string
+	var stagedImageArchive string
+	var discardSavedImageArchive bool
+	var oldImageRefs []string
+	var oldImageRefsKnown bool
+	defer func() { containerd.DiscardStagedImageTar(stagedImageArchive) }()
 
 	if s.registry.Exists(appID) {
 		if !req.Force {
@@ -533,6 +541,11 @@ func (s *AppManagerServer) InstallApp(ctx context.Context, req *proto.InstallReq
 		oldRestartCount = existingApp.RestartCount
 		oldInstalledAt = existingApp.InstalledAt
 		isUpdate = true
+		oldImageRefs, err = installedImageReferences(existingApp)
+		oldImageRefsKnown = err == nil
+		if err != nil {
+			logger.Warn("Cannot verify saved archive binding for app %s: %v", appID, err)
+		}
 
 		logger.Info("Preparing update of existing app %s (was running=%v)", appID, wasRunning)
 	}
@@ -576,6 +589,7 @@ func (s *AppManagerServer) InstallApp(ctx context.Context, req *proto.InstallReq
 				}, nil
 			}
 			logger.Info("Image pulled successfully: %s", req.ImagePath)
+			discardSavedImageArchive = true
 
 			// IMPORTANT: After pulling, override the manifest's image to match
 			// the normalized reference that containerd stores. This ensures
@@ -586,6 +600,10 @@ func (s *AppManagerServer) InstallApp(ctx context.Context, req *proto.InstallReq
 		} else {
 			// Import from local tar file
 			logger.Info("Importing image from local file: %s", req.ImagePath)
+			stagedImageArchive, err = containerd.StageImageTar(appID, req.ImagePath)
+			if err != nil {
+				return &proto.InstallResponse{Status: &proto.Status{Success: false, Message: fmt.Sprintf("Failed to stage image recovery archive: %v", err), Code: 500}}, nil
+			}
 			importedName, err := s.client.ImportImage(ctx, req.ImagePath, imageName)
 			if err != nil {
 				logger.Warn("Failed to import image: %v", err)
@@ -599,14 +617,17 @@ func (s *AppManagerServer) InstallApp(ctx context.Context, req *proto.InstallReq
 			}
 			logger.Info("Image imported successfully: %s", importedName)
 
-			// Save tar file for self-healing recovery after power loss
-			if saveErr := containerd.SaveImageTar(appManifest.Metadata.ID, req.ImagePath); saveErr != nil {
-				logger.Warn("Failed to save image tar for recovery: %v", saveErr)
-			}
-
-			// Clean up uploaded tar file after successful import
-			s.cleanupUploadedTar(req.ImagePath)
+			// Publish the recovery archive only when the install transaction
+			// commits; replacing it here would bind a failed update's tar to
+			// the still-installed old app.
+			savedImageSource = req.ImagePath
 		}
+	}
+	archiveBindingProven := oldImageRefsKnown &&
+		sameImageReferences(oldImageRefs, appManifest.ImageReferences()) &&
+		s.savedArchiveDigestsProven(ctx, appID, oldImageRefs)
+	if shouldDiscardSavedImageArchive(isUpdate, savedImageSource != "", archiveBindingProven, oldImageRefs, appManifest.ImageReferences()) {
+		discardSavedImageArchive = true
 	}
 
 	// Prepare every bundled package in a sibling tree. Force updates always run
@@ -617,6 +638,10 @@ func (s *AppManagerServer) InstallApp(ctx context.Context, req *proto.InstallReq
 	defer func() {
 		if !committed && stoppedExisting && wasRunning {
 			go func() {
+				if stateErr := s.registry.SetState(appID, registry.AppStateStopped); stateErr != nil {
+					logger.Error("Rollback: failed to mark previous app %s stopped before restart: %v", appID, stateErr)
+					return
+				}
 				if st, err := s.StartApp(context.Background(), &proto.StartRequest{AppId: appID}); err != nil || st == nil || !st.Success {
 					logger.Error("Rollback: failed to restart previous app %s: rpc=%v status=%v", appID, err, st)
 				}
@@ -742,6 +767,21 @@ func (s *AppManagerServer) InstallApp(ctx context.Context, req *proto.InstallReq
 		appInfo.InstalledAt = oldInstalledAt
 	}
 
+	// Invalidate the previous recovery archive BEFORE committing app state,
+	// whenever this install is about to replace or discard it. A crash
+	// between the registry commit below and the archive switch after it
+	// would leave the old tar with its still-matching digest sidecar behind
+	// a registry that already describes new content under the same mutable
+	// reference; after a metadata reset that stale pair verifies as valid
+	// and silently restores the old binary. Removing the binding first
+	// turns every crash window into "no archive", which fails forward to
+	// the registry instead of resurrecting stale content.
+	if stagedImageArchive != "" || discardSavedImageArchive {
+		if archiveErr := containerd.RemoveSavedImageTar(appInfo.ID); archiveErr != nil {
+			return &proto.InstallResponse{Status: &proto.Status{Success: false, Message: fmt.Sprintf("Failed to invalidate previous image recovery archive: %v", archiveErr), Code: 500}}, nil
+		}
+	}
+
 	// Register or update app
 	if isUpdate {
 		if err := s.registry.Update(appInfo); err != nil {
@@ -775,6 +815,19 @@ func (s *AppManagerServer) InstallApp(ctx context.Context, req *proto.InstallReq
 				Code:    500,
 			},
 		}, nil
+	}
+
+	// Publish the new recovery archive only after app state has committed;
+	// any previous archive was already invalidated above, so a failure here
+	// leaves "no archive" behind a committed app — recovery falls back to
+	// the registry rather than resurrecting stale content.
+	if stagedImageArchive != "" {
+		if archiveErr := containerd.PublishStagedImageTar(appInfo.ID, stagedImageArchive); archiveErr != nil {
+			return &proto.InstallResponse{Status: &proto.Status{Success: false, Message: fmt.Sprintf("Failed to save image recovery archive: %v", archiveErr), Code: 500}}, nil
+		}
+		s.recordSavedImageDigests(ctx, appInfo.ID, appManifest.ImageReferences())
+		stagedImageArchive = ""
+		s.cleanupUploadedTar(savedImageSource)
 	}
 
 	// Register plugin capabilities
@@ -938,6 +991,12 @@ func (s *AppManagerServer) runAsyncInstallSnapshot(taskID string, manifestData [
 	asyncAppID := appManifest.Metadata.ID
 	var isUpdate, wasRunning bool
 	var oldAppInfo *registry.AppInfo
+	var savedImageSource string
+	var stagedImageArchive string
+	var discardSavedImageArchive bool
+	var oldImageRefs []string
+	var oldImageRefsKnown bool
+	defer func() { containerd.DiscardStagedImageTar(stagedImageArchive) }()
 	if s.registry.Exists(asyncAppID) {
 		if !force {
 			task.Fail(fmt.Sprintf("App %s already exists. Use force=true to overwrite.", asyncAppID))
@@ -946,6 +1005,13 @@ func (s *AppManagerServer) runAsyncInstallSnapshot(taskID string, manifestData [
 		oldAppInfo, _ = s.registry.Get(asyncAppID)
 		isUpdate = oldAppInfo != nil
 		wasRunning = isUpdate && oldAppInfo.State == registry.AppStateRunning
+		if isUpdate {
+			oldImageRefs, err = installedImageReferences(oldAppInfo)
+			oldImageRefsKnown = err == nil
+			if err != nil {
+				logger.Warn("Cannot verify saved archive binding for app %s: %v", asyncAppID, err)
+			}
+		}
 		task.Update("validating", 4, "Preparing existing app replacement...")
 	}
 
@@ -991,10 +1057,16 @@ func (s *AppManagerServer) runAsyncInstallSnapshot(taskID string, manifestData [
 			}
 			normalizedRef := manifest.NormalizeImageName(imagePath)
 			appManifest.Spec.Image = normalizedRef
+			discardSavedImageArchive = true
 			task.Update("pulling", 80, "Image pull complete")
 		} else {
 			// Local file — import (fast)
 			task.Update("pulling", 10, "Importing local image...")
+			stagedImageArchive, err = containerd.StageImageTar(asyncAppID, imagePath)
+			if err != nil {
+				task.Fail(fmt.Sprintf("Failed to stage image recovery archive: %v", err))
+				return
+			}
 			importedName, err := s.client.ImportImage(ctx, imagePath, imageName)
 			if err != nil {
 				task.Fail(fmt.Sprintf("Failed to import image: %v", err))
@@ -1071,13 +1143,8 @@ func (s *AppManagerServer) runAsyncInstallSnapshot(taskID string, manifestData [
 				}
 			}
 
-			// Save tar file for self-healing recovery after power loss
-			if saveErr := containerd.SaveImageTar(appManifest.Metadata.ID, imagePath); saveErr != nil {
-				logger.Warn("Failed to save image tar for recovery: %v", saveErr)
-			}
-
-			// Clean up uploaded tar file after successful import
-			s.cleanupUploadedTar(imagePath)
+			// Publish the recovery archive only at the transaction commit point.
+			savedImageSource = imagePath
 		}
 	} else if s.client != nil && len(imageRefs) > 0 {
 		// No local tar was uploaded. Before proceeding, verify every image
@@ -1098,6 +1165,12 @@ func (s *AppManagerServer) runAsyncInstallSnapshot(taskID string, manifestData [
 	} else {
 		task.Update("pulling", 80, "No image to pull")
 	}
+	archiveBindingProven := oldImageRefsKnown &&
+		sameImageReferences(oldImageRefs, appManifest.ImageReferences()) &&
+		s.savedArchiveDigestsProven(ctx, asyncAppID, oldImageRefs)
+	if shouldDiscardSavedImageArchive(isUpdate, savedImageSource != "", archiveBindingProven, oldImageRefs, appManifest.ImageReferences()) {
+		discardSavedImageArchive = true
+	}
 
 	var modelTx *bundledModelTransaction
 	committed := false
@@ -1105,6 +1178,10 @@ func (s *AppManagerServer) runAsyncInstallSnapshot(taskID string, manifestData [
 	defer func() {
 		if !committed && stoppedExisting && wasRunning {
 			go func() {
+				if stateErr := s.registry.SetState(asyncAppID, registry.AppStateStopped); stateErr != nil {
+					logger.Error("Rollback: failed to mark previous app %s stopped before restart: %v", asyncAppID, stateErr)
+					return
+				}
 				if st, err := s.StartApp(context.Background(), &proto.StartRequest{AppId: asyncAppID}); err != nil || st == nil || !st.Success {
 					logger.Error("Rollback: failed to restart previous app %s: rpc=%v status=%v", asyncAppID, err, st)
 				}
@@ -1216,6 +1293,22 @@ func (s *AppManagerServer) runAsyncInstallSnapshot(taskID string, manifestData [
 		appInfo.InstalledAt = oldAppInfo.InstalledAt
 	}
 
+	// Invalidate the previous recovery archive BEFORE committing app state,
+	// whenever this install is about to replace or discard it. A crash
+	// between the registry commit below and the archive switch after it
+	// would leave the old tar with its still-matching digest sidecar behind
+	// a registry that already describes new content under the same mutable
+	// reference; after a metadata reset that stale pair verifies as valid
+	// and silently restores the old binary. Removing the binding first
+	// turns every crash window into "no archive", which fails forward to
+	// the registry instead of resurrecting stale content.
+	if stagedImageArchive != "" || discardSavedImageArchive {
+		if archiveErr := containerd.RemoveSavedImageTar(appInfo.ID); archiveErr != nil {
+			task.Fail(fmt.Sprintf("Failed to invalidate previous image recovery archive: %v", archiveErr))
+			return
+		}
+	}
+
 	task.Update("registering", 90, "Saving app registry...")
 	if isUpdate {
 		err = s.registry.Update(appInfo)
@@ -1237,6 +1330,20 @@ func (s *AppManagerServer) runAsyncInstallSnapshot(taskID string, manifestData [
 	task.Update("registering", 95, "Registering permissions...")
 	if err := s.registerAppPermissions(ctx, appInfo.ID, appManifest); err != nil {
 		logger.Warn("Failed to register app permissions: %v", err)
+	}
+
+	// Publish the new recovery archive only after app state has committed;
+	// any previous archive was already invalidated above, so a failure here
+	// leaves "no archive" behind a committed app — recovery falls back to
+	// the registry rather than resurrecting stale content.
+	if stagedImageArchive != "" {
+		if archiveErr := containerd.PublishStagedImageTar(appInfo.ID, stagedImageArchive); archiveErr != nil {
+			task.Fail(fmt.Sprintf("Failed to save image recovery archive: %v", archiveErr))
+			return
+		}
+		s.recordSavedImageDigests(ctx, appInfo.ID, appManifest.ImageReferences())
+		stagedImageArchive = ""
+		s.cleanupUploadedTar(savedImageSource)
 	}
 
 	// The install is committed from here: discard the old bundled tree backup.
@@ -1269,11 +1376,53 @@ func (s *AppManagerServer) runAsyncInstallSnapshot(taskID string, manifestData [
 	task.Complete(appInfo.ID)
 }
 
+func startProgressTaskID(appID string) string {
+	return "start-" + appID
+}
+
+func updateStartProgress(task *InstallTask, phase string, percent float64, message string) {
+	if task != nil {
+		task.Update(phase, percent, message)
+	}
+}
+
+func finishStartProgress(task *InstallTask, appID string, response *proto.Status, rpcErr error) {
+	if task == nil {
+		return
+	}
+	if rpcErr != nil {
+		task.FailWithLabel("Start failed", rpcErr.Error())
+		return
+	}
+	if response == nil {
+		task.FailWithLabel("Start failed", "Application start returned no status")
+		return
+	}
+	if !response.Success {
+		task.FailWithLabel("Start failed", response.Message)
+		return
+	}
+	task.CompleteWithMessage(appID, "Application started")
+}
+
 // StartApp implements AppManager.StartApp
-func (s *AppManagerServer) StartApp(ctx context.Context, req *proto.StartRequest) (*proto.Status, error) {
+func (s *AppManagerServer) StartApp(ctx context.Context, req *proto.StartRequest) (response *proto.Status, rpcErr error) {
 	logger.Info("StartApp called: app_id=%s", req.AppId)
 	unlockApp := s.lockAppMutation(req.AppId)
 	defer unlockApp()
+
+	var progress *InstallTask
+	if s.taskStore != nil {
+		progress = s.taskStore.CreateOperation(
+			startProgressTaskID(req.AppId),
+			"checking_image",
+			5,
+			"Checking application images...",
+		)
+	}
+	defer func() {
+		finishStartProgress(progress, req.AppId, response, rpcErr)
+	}()
 
 	// Get app info
 	appInfo, err := s.registry.Get(req.AppId)
@@ -1316,15 +1465,15 @@ func (s *AppManagerServer) StartApp(ctx context.Context, req *proto.StartRequest
 
 	// Check if this is a multi-container application
 	if appManifest.IsMultiContainer() {
-		return s.startMultiContainerApp(ctx, req.AppId, appInfo, appManifest)
+		return s.startMultiContainerApp(ctx, req.AppId, appInfo, appManifest, progress)
 	}
 
 	// Single container mode (existing logic)
-	return s.startSingleContainerApp(ctx, req.AppId, appInfo, appManifest)
+	return s.startSingleContainerApp(ctx, req.AppId, appInfo, appManifest, progress)
 }
 
 // startSingleContainerApp starts a single-container application
-func (s *AppManagerServer) startSingleContainerApp(ctx context.Context, appID string, appInfo *registry.AppInfo, appManifest *manifest.AppManifest) (*proto.Status, error) {
+func (s *AppManagerServer) startSingleContainerApp(ctx context.Context, appID string, appInfo *registry.AppInfo, appManifest *manifest.AppManifest, progress *InstallTask) (*proto.Status, error) {
 	// IMPORTANT: Use the image reference stored in the registry (set during
 	// InstallApp) rather than re-reading from the manifest file. The registry
 	// entry contains the normalized image name that matches what containerd
@@ -1350,10 +1499,20 @@ func (s *AppManagerServer) startSingleContainerApp(ctx context.Context, appID st
 	}
 	// Create and start container via containerd
 	if s.runtime != nil {
+		ctxWithNamespace := namespaces.WithNamespace(ctx, s.config.Containerd.Namespace)
+		if err := s.ensureAppImagesAvailable(ctxWithNamespace, appID, appManifest.ImageReferences(), progress); err != nil {
+			return &proto.Status{
+				Success: false,
+				Message: fmt.Sprintf("Failed to restore required application images: %v", err),
+				Code:    500,
+			}, nil
+		}
+
 		// Preload required models before creating the container. A logical
 		// registration refusal (including an id/path/config collision) must
 		// stop the start — otherwise the app launches against no model or
 		// somebody else's incumbent registration.
+		updateStartProgress(progress, "preloading_models", 65, "Preloading required models...")
 		if err := s.PreloadModels(ctx, appID, appManifest); err != nil {
 			return &proto.Status{
 				Success: false,
@@ -1362,34 +1521,8 @@ func (s *AppManagerServer) startSingleContainerApp(ctx context.Context, appID st
 			}, nil
 		}
 
-		// Ensure namespace is set in context for containerd operations
-		ctxWithNamespace := namespaces.WithNamespace(ctx, s.config.Containerd.Namespace)
-
-		// Auto-pull: if the image isn't in containerd yet, try to pull it.
-		// This handles cases where the app was installed before PullImage was
-		// implemented, or the image was pruned.
 		imageName := appManifest.GetNormalizedImage()
-		if _, err := s.client.GetImage(ctxWithNamespace, imageName); err != nil {
-			logger.Warn("Image %s (manifest.image=%q) not found locally, attempting to pull", imageName, appManifest.Spec.Image)
-			if pullErr := s.client.PullImage(ctxWithNamespace, imageName); pullErr != nil {
-				// Readable failure: name the image, explain the two likely root
-				// causes (tag mismatch on the imported tar, or an offline device
-				// that cannot reach a registry), point to the remediation, and
-				// keep the original pull error for diagnostics.
-				return &proto.Status{
-					Success: false,
-					Message: fmt.Sprintf(
-						"Image %s is not present locally and could not be pulled. "+
-							"This usually means the imported image tar's tag does not match manifest.image (%q), "+
-							"or the device is offline and cannot reach a registry. "+
-							"Re-import the app together with its image tar, or ensure the image tag matches manifest.image. "+
-							"Pull error: %v",
-						imageName, appManifest.Spec.Image, pullErr),
-					Code: 500,
-				}, nil
-			}
-			logger.Info("Image pulled successfully on start: %s", imageName)
-		}
+		updateStartProgress(progress, "creating_container", 80, "Creating application container...")
 
 		// Check if container already exists (from previous run)
 		// If exists, remove it first to avoid snapshot conflicts
@@ -1441,6 +1574,7 @@ func (s *AppManagerServer) startSingleContainerApp(ctx context.Context, appID st
 		}
 
 		// Start container
+		updateStartProgress(progress, "starting_container", 92, "Starting application container...")
 		task, err := s.runtime.StartAppContainer(ctxWithNamespace, container, appID)
 		if err != nil {
 			// Try to remove container if start failed
@@ -1515,7 +1649,7 @@ func (s *AppManagerServer) startSingleContainerApp(ctx context.Context, appID st
 }
 
 // startMultiContainerApp starts a multi-container application (Main/Sub architecture)
-func (s *AppManagerServer) startMultiContainerApp(ctx context.Context, appID string, appInfo *registry.AppInfo, appManifest *manifest.AppManifest) (*proto.Status, error) {
+func (s *AppManagerServer) startMultiContainerApp(ctx context.Context, appID string, appInfo *registry.AppInfo, appManifest *manifest.AppManifest, progress *InstallTask) (*proto.Status, error) {
 	logger.Info("Starting multi-container app: app_id=%s, containers=%d", appID, len(appManifest.Spec.Containers))
 
 	if s.runtime == nil {
@@ -1527,11 +1661,19 @@ func (s *AppManagerServer) startMultiContainerApp(ctx context.Context, appID str
 	}
 
 	ctxWithNamespace := namespaces.WithNamespace(ctx, s.config.Containerd.Namespace)
+	if err := s.ensureAppImagesAvailable(ctxWithNamespace, appID, imageReferencesForApp(appInfo, appManifest), progress); err != nil {
+		return &proto.Status{
+			Success: false,
+			Message: fmt.Sprintf("Failed to restore required application images: %v", err),
+			Code:    500,
+		}, nil
+	}
 
 	// Preload required models before touching the existing multi-container
 	// instance. A failed restore leaves the currently running instance alone
 	// instead of tearing it down and then discovering the replacement cannot
 	// infer.
+	updateStartProgress(progress, "preloading_models", 65, "Preloading required models...")
 	if err := s.PreloadModels(ctx, appID, appManifest); err != nil {
 		return &proto.Status{
 			Success: false,
@@ -1551,6 +1693,7 @@ func (s *AppManagerServer) startMultiContainerApp(ctx context.Context, appID str
 	s.multiContainerMutex.Unlock()
 
 	// Create all containers
+	updateStartProgress(progress, "creating_container", 80, "Creating application containers...")
 	instance, err := s.runtime.CreateMultiContainerApp(
 		ctxWithNamespace,
 		appID,
@@ -1566,6 +1709,7 @@ func (s *AppManagerServer) startMultiContainerApp(ctx context.Context, appID str
 	}
 
 	// Start all containers in order
+	updateStartProgress(progress, "starting_container", 92, "Starting application containers...")
 	if err := s.runtime.StartMultiContainerApp(ctxWithNamespace, appID, instance, appManifest); err != nil {
 		// Cleanup on failure
 		s.runtime.RemoveMultiContainerApp(ctxWithNamespace, instance)
@@ -1650,18 +1794,35 @@ func (s *AppManagerServer) StopApp(ctx context.Context, req *proto.StopRequest) 
 		}, nil
 	}
 
-	// Use a background context for the actual stop operation
-	termCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	// Use a background context for the actual stop operation. Multi-container
+	// tasks stop sequentially to honor shutdown_order, and every task may spend
+	// both its graceful window and its detached force-kill phase. Size the
+	// deadline from the actual tracked task count instead of covering only the
+	// first task.
+	gracefulSeconds := stopbudget.NormalizeGracefulTimeoutSeconds(req.TimeoutSeconds)
+	containerCount := 1
+	if appInfo.IsMultiContainer {
+		// Count from the immutable installed manifest instead of the live task
+		// map, which the ordered stop loop mutates as tasks exit. If the
+		// manifest is temporarily unreadable, use the validated maximum so the
+		// fallback name-ordered stop still has a safe deadline.
+		containerCount = stopbudget.MaxContainersPerApp
+		if appManifest, loadErr := manifest.LoadManifest(appInfo.ManifestPath); loadErr == nil && len(appManifest.Spec.Containers) > 0 {
+			containerCount = len(appManifest.Spec.Containers)
+		}
+	}
+	stopBudget := stopbudget.ForContainers(gracefulSeconds, containerCount)
+	termCtx, cancel := context.WithTimeout(context.Background(), stopBudget)
 	defer cancel()
 	termCtx = s.withNamespace(termCtx)
 
 	// Check if this is a multi-container application
 	if appInfo.IsMultiContainer {
-		return s.stopMultiContainerApp(termCtx, req.AppId, appInfo, req.TimeoutSeconds)
+		return s.stopMultiContainerApp(termCtx, req.AppId, appInfo, gracefulSeconds)
 	}
 
 	// Single container mode
-	return s.stopSingleContainerApp(termCtx, req.AppId, appInfo, req.TimeoutSeconds)
+	return s.stopSingleContainerApp(termCtx, req.AppId, appInfo, gracefulSeconds)
 }
 
 // stopSingleContainerApp stops a single-container application
@@ -1672,23 +1833,46 @@ func (s *AppManagerServer) stopSingleContainerApp(ctx context.Context, appID str
 		ctxWithNamespace := namespaces.WithNamespace(ctx, s.config.Containerd.Namespace)
 
 		container, err := s.client.GetContainer(ctxWithNamespace, appInfo.ContainerID)
-		if err == nil {
+		if err != nil {
+			if !errdefs.IsNotFound(err) {
+				return &proto.Status{
+					Success: false,
+					Message: fmt.Sprintf("Failed to get container: %v", err),
+					Code:    500,
+				}, nil
+			}
+			// Container is gone; nothing to stop at the runtime level.
+		} else {
 			// Get task with namespace context
 			task, err := container.Task(ctxWithNamespace, nil)
-			if err == nil {
+			if err != nil {
+				if !errdefs.IsNotFound(err) {
+					return &proto.Status{
+						Success: false,
+						Message: fmt.Sprintf("Failed to get container task: %v", err),
+						Code:    500,
+					}, nil
+				}
+				// No task: the container is not running at the runtime level.
+			} else {
 				timeout := int32(timeoutSeconds)
 				if timeout <= 0 {
 					timeout = 10 // Default 10 seconds
 				}
 				if err := s.runtime.StopAppContainer(ctxWithNamespace, task, timeout); err != nil {
-					logger.Warn("Failed to stop container: %v", err)
-					// Continue with state update even if stop fails
+					if !errdefs.IsNotFound(err) {
+						// The task could not be proven stopped. Report failure
+						// instead of updating state: pretending the app stopped
+						// would orphan a still-running container.
+						logger.Error("Failed to stop container for app %s: %v", appID, err)
+						return &proto.Status{
+							Success: false,
+							Message: fmt.Sprintf("Failed to stop container: %v", err),
+							Code:    500,
+						}, nil
+					}
 				}
-			} else {
-				logger.Warn("Failed to get container task: %v", err)
 			}
-		} else {
-			logger.Warn("Failed to get container: %v", err)
 		}
 	}
 
@@ -1755,16 +1939,27 @@ func (s *AppManagerServer) stopMultiContainerApp(ctx context.Context, appID stri
 	// Load manifest to get shutdown order
 	appManifest, err := manifest.LoadManifest(appInfo.ManifestPath)
 	if err != nil {
-		logger.Warn("Failed to load manifest for shutdown: %v", err)
+		logger.Warn("Failed to load manifest for shutdown, stopping tasks in name order: %v", err)
 	}
 
 	ctxWithNamespace := namespaces.WithNamespace(ctx, s.config.Containerd.Namespace)
 
-	// Stop containers in order
+	// Stop containers in order. On failure report it honestly and keep the
+	// instance tracked (and the state running) so a retry can stop the rest;
+	// marking the app stopped here would orphan still-running containers.
+	var stopErr error
 	if appManifest != nil {
-		if err := s.runtime.StopMultiContainerApp(ctxWithNamespace, instance, appManifest, timeoutSeconds); err != nil {
-			logger.Warn("Failed to stop multi-container app: %v", err)
-		}
+		stopErr = s.runtime.StopMultiContainerApp(ctxWithNamespace, instance, appManifest, timeoutSeconds)
+	} else {
+		stopErr = s.runtime.StopInstanceTasks(ctxWithNamespace, instance, timeoutSeconds)
+	}
+	if stopErr != nil {
+		logger.Error("Failed to stop multi-container app %s: %v", appID, stopErr)
+		return &proto.Status{
+			Success: false,
+			Message: fmt.Sprintf("Failed to stop multi-container app: %v", stopErr),
+			Code:    500,
+		}, nil
 	}
 
 	// Remove from tracking
@@ -1879,7 +2074,7 @@ func (s *AppManagerServer) UninstallApp(ctx context.Context, req *proto.Uninstal
 	}
 
 	// Remove saved tar file (self-healing backup)
-	tarPath := filepath.Join("/data/apps/images", req.AppId+".tar")
+	tarPath := containerd.SavedImageTarPath(req.AppId)
 	if _, err := os.Stat(tarPath); err == nil {
 		if err := os.Remove(tarPath); err != nil {
 			logger.Warn("Failed to remove tar file %s: %v", tarPath, err)
@@ -2614,6 +2809,7 @@ func (s *AppManagerServer) syncAppStates() {
 func (s *AppManagerServer) recoverAppsOnStartup() {
 	s.syncAppStates()
 	s.repairSnapshotsIfNeeded()
+	s.restorePersistedAppImages()
 
 	apps := s.registry.List()
 	for _, app := range apps {
@@ -3001,7 +3197,7 @@ func (s *AppManagerServer) extractImageModels(ctx context.Context, appID string,
 			fail("registering unpacked model at %s failed: %s", hefPath, regResp.Status.Message)
 			continue
 		}
-		if reg.ModelType == "detection" {
+		if model.LoadProbeWorthy(reg.ModelType) {
 			if smokeErr := s.probeFreshRegistration(ctx, client, appID, p.id, reg.ModelType != ""); smokeErr != nil {
 				fail("postprocess smoke test failed (%v); registration rolled back", smokeErr)
 				// The registration is gone; drop the unpacked files too so a
@@ -3288,7 +3484,7 @@ func (s *AppManagerServer) PreloadModels(ctx context.Context, appID string, appM
 			// the HEF and sidecar are kept either way (the next start retries;
 			// only reinstall rewrites them), but a known-broken registration
 			// is not left behind for the app to infer against.
-			if !preexisting[modelID] && reg.ModelType == "detection" {
+			if !preexisting[modelID] && model.LoadProbeWorthy(reg.ModelType) {
 				if err := s.probeFreshRegistration(ctx, client, appID, modelID, reg.ModelType != ""); err != nil {
 					recordFailure(modelID, fmt.Sprintf("restored bundled model %s for app %s failed its postprocess smoke test: %v", modelID, appID, err))
 				}
@@ -3337,7 +3533,7 @@ func (s *AppManagerServer) preloadPlatformModel(ctx context.Context, client infe
 	}
 	logger.Info("Preloaded model %s (path: %s, type: %s) for app %s", modelID, path, grpcType, appID)
 
-	if !fresh || model.ResolveModelType(meta.ModelType) != "detection" {
+	if !fresh || !model.LoadProbeWorthy(meta.ModelType) {
 		return nil
 	}
 	// The stored file stays (the platform row owns it); only this freshly

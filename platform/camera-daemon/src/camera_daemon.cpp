@@ -38,6 +38,7 @@
 #include <set>
 #include <nlohmann/json.hpp>
 #include <cmath>
+#include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <cstdio>
@@ -48,6 +49,7 @@
 #include <sys/types.h>
 #include <sys/mman.h>
 #include <sys/ioctl.h>
+#include <dirent.h>
 #include <linux/dma-buf.h>
 #include <unistd.h>
 
@@ -111,6 +113,184 @@ constexpr const char* kTransformLensHintPath = "/data/aipc/etc/transform_lens_hi
 // profile default (replay-on-boot wins over HAL's own profile persistence).
 constexpr const char* kMediaConfigFieldsPath = "/data/aipc/etc/media_config_fields.json";
 
+// Shutdown encoder teardown: bounded retries when destroy_all() parks
+// tombstones (packet callbacks not yet proven quiesced) before falling back
+// to the forced-exit backstop — pipeline deinit / HAL unload under a live
+// copied callback is a use-after-free, not an acceptable fallback.
+constexpr int kShutdownTeardownAttempts = 3;
+constexpr int kShutdownTeardownBackoffMs = 500;
+
+// Runtime rebuilds use the same bounded tombstone reclamation as shutdown.
+// Returning to the RPC caller with only some EncoderManager entries removed
+// makes all surviving streams silently black, so failure to restore a complete
+// registration set must hand control to the service supervisor instead.
+constexpr int kRuntimeTeardownRecoveryAttempts = 3;
+constexpr int kRuntimeTeardownRecoveryBackoffMs = 500;
+
+// The normal pipeline can be intentionally silent for several seconds during
+// a profile/encoder rebuild. Ten seconds is beyond those ordinary windows but
+// still captures a permanent denoise/resize stall before client reconnect logs
+// swamp the useful evidence. An upstream (raw + encoded) stall is unrecoverable
+// inside MediaLibrary 1.13 once the denoise Gst task exits, so the next poll
+// requests a clean systemd-supervised process restart after the snapshot.
+constexpr uint64_t kPipelineStallSnapshotMs = 10000;
+constexpr uint64_t kPipelineRecoveryFreshMs = 1500;
+constexpr auto kPipelineDiagnosticPollInterval = std::chrono::seconds(1);
+constexpr const char* kPipelineRecoveryStatePath =
+    "/run/aipc/camera-pipeline-recovery.state";
+constexpr uint64_t kPipelineRecoveryWindowSec = 10 * 60;
+constexpr size_t kPipelineRecoveryMaxAttempts = 3;
+// Feed-stall escalation pacing: a persistent encoder-input reject (caps/layout
+// fault) would otherwise loop supervisor restarts every poll. One escalation
+// per window; if the fault survives the restart it stays visible (and the
+// ledger above caps the total at kPipelineRecoveryMaxAttempts per 10min).
+constexpr auto kFeedStallEscalationCooldown = std::chrono::minutes(10);
+
+static uint64_t boottime_seconds() {
+    struct timespec ts{};
+    if (::clock_gettime(CLOCK_BOOTTIME, &ts) != 0 || ts.tv_sec < 0) return 0;
+    return static_cast<uint64_t>(ts.tv_sec);
+}
+
+// Reserve one recovery attempt in a /run ledger shared by successive
+// camera-daemon processes. /run is cleared on reboot, CLOCK_BOOTTIME is immune
+// to wall-clock corrections, and fail-closed I/O avoids a restart storm when
+// the ledger cannot be maintained.
+static bool reserve_pipeline_recovery_attempt() {
+    const uint64_t now = boottime_seconds();
+    if (now == 0) {
+        HAL_LOG_ERROR("CameraDaemon: PIPELINE_AUTO_RECOVERY suppressed: "
+                      "CLOCK_BOOTTIME unavailable");
+        return false;
+    }
+
+    std::vector<uint64_t> recent;
+    {
+        std::ifstream in(kPipelineRecoveryStatePath);
+        uint64_t stamp = 0;
+        while (in >> stamp) {
+            if (stamp <= now && now - stamp < kPipelineRecoveryWindowSec) {
+                recent.push_back(stamp);
+            }
+        }
+    }
+
+    if (recent.size() >= kPipelineRecoveryMaxAttempts) {
+        HAL_LOG_ERROR("CameraDaemon: PIPELINE_AUTO_RECOVERY suppressed: "
+                      "%zu attempts already used in %lus",
+                      recent.size(),
+                      static_cast<unsigned long>(kPipelineRecoveryWindowSec));
+        return false;
+    }
+    recent.push_back(now);
+
+    const std::string tmp = std::string(kPipelineRecoveryStatePath) + ".tmp." +
+        std::to_string(static_cast<long long>(::getpid()));
+    {
+        std::ofstream out(tmp, std::ios::out | std::ios::trunc);
+        if (!out.is_open()) {
+            HAL_LOG_ERROR("CameraDaemon: PIPELINE_AUTO_RECOVERY suppressed: "
+                          "cannot open recovery ledger %s: %s",
+                          tmp.c_str(), std::strerror(errno));
+            return false;
+        }
+        for (const uint64_t stamp : recent) out << stamp << '\n';
+        out.flush();
+        if (!out.good()) {
+            HAL_LOG_ERROR("CameraDaemon: PIPELINE_AUTO_RECOVERY suppressed: "
+                          "cannot write recovery ledger %s", tmp.c_str());
+            out.close();
+            ::unlink(tmp.c_str());
+            return false;
+        }
+    }
+    if (::rename(tmp.c_str(), kPipelineRecoveryStatePath) != 0) {
+        HAL_LOG_ERROR("CameraDaemon: PIPELINE_AUTO_RECOVERY suppressed: "
+                      "cannot commit recovery ledger %s: %s",
+                      kPipelineRecoveryStatePath, std::strerror(errno));
+        ::unlink(tmp.c_str());
+        return false;
+    }
+
+    HAL_LOG_WARNING("CameraDaemon: PIPELINE_AUTO_RECOVERY reserved attempt=%zu/%zu "
+                    "window_sec=%lu",
+                    recent.size(), kPipelineRecoveryMaxAttempts,
+                    static_cast<unsigned long>(kPipelineRecoveryWindowSec));
+    return true;
+}
+
+static std::string read_proc_single_line(const std::string& path) {
+    std::ifstream in(path);
+    std::string line;
+    if (!std::getline(in, line)) return "?";
+    while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) {
+        line.pop_back();
+    }
+    return line.empty() ? "?" : line;
+}
+
+static std::string read_proc_thread_state(long tid) {
+    std::ifstream in("/proc/self/task/" + std::to_string(tid) + "/status");
+    std::string line;
+    while (std::getline(in, line)) {
+        if (line.rfind("State:", 0) == 0) {
+            const auto first = line.find_first_not_of(" \t", 6);
+            return first == std::string::npos ? "?" : line.substr(first);
+        }
+    }
+    return "?";
+}
+
+/**
+ * A non-invasive substitute for an always-on debugger.  wchan tells us
+ * whether MediaLibrary/GStreamer workers are blocked in futex, poll, socket
+ * I/O, etc.  It cannot provide user stacks, but it is safe to run from the
+ * liveness monitor and leaves enough TID/name evidence for a later gdb attach.
+ */
+static void dump_pipeline_thread_wait_snapshot() {
+    DIR* dir = ::opendir("/proc/self/task");
+    if (!dir) {
+        HAL_LOG_ERROR("CameraDaemon: PIPELINE_STALL_THREAD_SNAPSHOT open failed: %s",
+                      std::strerror(errno));
+        return;
+    }
+
+    std::vector<long> tids;
+    while (auto* entry = ::readdir(dir)) {
+        if (!entry->d_name[0] || !std::isdigit(
+                static_cast<unsigned char>(entry->d_name[0]))) {
+            continue;
+        }
+        char* end = nullptr;
+        const long tid = std::strtol(entry->d_name, &end, 10);
+        if (end && *end == '\0' && tid > 0) tids.push_back(tid);
+    }
+    ::closedir(dir);
+    std::sort(tids.begin(), tids.end());
+
+    HAL_LOG_ERROR("CameraDaemon: PIPELINE_STALL_THREAD_SNAPSHOT begin threads=%zu",
+                  tids.size());
+    for (const long tid : tids) {
+        const std::string base = "/proc/self/task/" + std::to_string(tid);
+        const std::string name = read_proc_single_line(base + "/comm");
+        const std::string state = read_proc_thread_state(tid);
+        const std::string wchan = read_proc_single_line(base + "/wchan");
+        HAL_LOG_ERROR("CameraDaemon: PIPELINE_STALL_THREAD tid=%ld name=%s state=%s wchan=%s",
+                      tid, name.c_str(), state.c_str(), wchan.c_str());
+    }
+    HAL_LOG_ERROR("CameraDaemon: PIPELINE_STALL_THREAD_SNAPSHOT end");
+}
+
+[[noreturn]] void force_supervisor_restart_after_encoder_recovery_failure(
+    const char* operation) {
+    HAL_LOG_ERROR("CameraDaemon: %s could not restore a complete encoder "
+                  "registration set — forcing process exit for supervisor "
+                  "restart instead of continuing with black streams",
+                  operation ? operation : "runtime rebuild");
+    std::fflush(nullptr);
+    std::_Exit(EXIT_FAILURE);
+}
+
 // Allow-list of writable scalar profile fields. config_field deliberately does
 // NOT cover fields already owned by a typed RPC (dewarp/bitrate/gop/rotation/flip/
 // ISP exposure) — exposing them here would create a two-writer race. Add a field
@@ -142,6 +322,10 @@ constexpr const char* kIspConfigPath = "/data/aipc/etc/isp_config.json";
 // {"profile_name":"..."} (no proto) so the helpers are unconditional. Hardcoded
 // (KISS) to match the C++ side's /data/aipc/etc default-root convention.
 constexpr const char* kProfileConfigPath = "/data/aipc/etc/profile_config.json";
+
+// Auto-iris toggle + tuning-override mirror (plain-string JSON, same
+// /data/aipc/etc persistence convention as the mirrors above).
+constexpr const char* kAutoIrisConfigPath = "/data/aipc/etc/auto_iris.json";
 
 // Last user-settled lens position (zoom/focus motor positions + ratio).
 // Same persistence convention as the profile mirror: /data/aipc/etc/*.json
@@ -507,7 +691,9 @@ bool CameraDaemon::init(const DaemonConfig& config) {
                          persisted.auto_exposure() ? 1 : 0,
                          persisted.noise_reduction(), persisted.wdr_value(),
                          persisted.powerline_freq(), persisted.awb_index());
-            update_isp_settings(persisted);
+            // force_apply: the persisted snapshot typically equals the boot
+            // cache, and hardware here still carries profile defaults.
+            update_isp_settings(persisted, /*force_apply=*/true);
         }
     }
 #endif
@@ -541,6 +727,7 @@ bool CameraDaemon::init(const DaemonConfig& config) {
     wdcfg.scan_interval = std::chrono::milliseconds(config_.watchdog_scan_ms);
     wdcfg.frame_timeout = std::chrono::milliseconds(config_.watchdog_timeout_ms);
     wdcfg.warn_threshold = std::chrono::milliseconds(config_.watchdog_warn_ms);
+    wdcfg.in_use_timeout = std::chrono::milliseconds(config_.watchdog_in_use_timeout_ms);
 
     watchdog_ = std::make_unique<FrameWatchdog>(wdcfg);
     frame_router_ = std::make_unique<FrameRouter>(video_source_.get(),
@@ -631,6 +818,37 @@ bool CameraDaemon::init(const DaemonConfig& config) {
     // Wire VideoSource callbacks to FrameRouter through the pre-encode overlay path.
     bind_video_source_callbacks();
 
+#ifdef HAS_GRPC
+    // DPM boot re-arm (test issue #13: 隐私遮挡+AI自动遮挡, 重启后AI自动遮挡关闭).
+    // The persisted privacy-mask replay earlier in init() ran before frame_router_
+    // existed, so its DPM start failed the frame_router/media_ctx guard in
+    // start_dpm_worker and left dpm_enabled_ honestly OFF while the static mask
+    // applied fine — every reboot silently lost AI auto-masking. The router and
+    // the pre-encode frame callbacks (offer_frame path) are live now, and gRPC
+    // is not yet serving, so re-arm exactly once from the persisted desired
+    // state: static fields come from the LIVE config (true no-op on re-apply,
+    // immune to any flip remap the transform replay performed in between),
+    // DPM fields from the mirror. Skipped when the worker is already armed or
+    // DPM was not requested. A restricted/failed re-arm keeps honest OFF; the
+    // mirror keeps the desired state, so the next reboot retries.
+    {
+        aipc::camera::PrivacyMaskConfig persisted;
+        if (load_privacy_mask_config(&persisted) && persisted.dpm_enabled() &&
+            !dpm_armed_) {
+            aipc::camera::PrivacyMaskConfig live;
+            if (get_privacy_mask_config(live)) {
+                live.set_dpm_enabled(true);
+                live.set_dpm_labels(persisted.dpm_labels());
+                live.set_dpm_mode(persisted.dpm_mode());
+                live.set_dpm_color(persisted.dpm_color());
+                set_privacy_mask_config(live);
+                HAL_LOG_INFO("CameraDaemon: DPM boot re-arm after frame_router ready: %s",
+                             dpm_enabled_ ? "armed" : "still off (restricted or start failed)");
+            }
+        }
+    }
+#endif
+
     // Start watchdog with reclaim callback
     watchdog_->start([this](uint64_t frame_id) {
         frame_router_->force_reclaim(frame_id);
@@ -644,61 +862,8 @@ bool CameraDaemon::init(const DaemonConfig& config) {
         }
     }
 
-    // Reapply persisted active profile. Placed LATE in init — after init_rtsp()
-    // and the encoded/FD publishers are up (switch_profile tears down + rebuilds
-    // those consumers), and before start_grpc_server so no RPC can race the
-    // replay. GUARDED: read the HAL's current profile and only switch when the
-    // persisted name differs, so a clean boot whose YAML/default profile already
-    // matches does NOT rebuild the pipeline (avoids startup churn). A failed
-    // replay is logged + swallowed: the running default profile is still valid.
-    {
-        std::string persisted_profile;
-        if (load_profile_config(&persisted_profile)) {
-            // Pre-per-lens images persisted the shared IR entry name. Map it
-            // to this lens's effective entry so the guard and the replay use
-            // the same name the daemon would switch to (and so the guard
-            // still recognizes it as an infrared profile to force day on
-            // boot, instead of replaying the other lens's IQ tuning).
-            if (persisted_profile == "Infrared_Basic" &&
-                config_.infrared.infrared_profile == "Infrared_Basic_FG2009") {
-                HAL_LOG_INFO("CameraDaemon: mapping persisted IR profile '%s' -> '%s' (per-lens)",
-                             persisted_profile.c_str(),
-                             config_.infrared.infrared_profile.c_str());
-                persisted_profile = config_.infrared.infrared_profile;
-            }
-            std::string current = get_current_profile();
-            const bool force_day_on_boot = config_.infrared.enabled &&
-                config_.infrared.default_mode != "infrared";
-            const bool persisted_infrared_profile =
-                persisted_profile == config_.infrared.infrared_profile;
-            if (force_day_on_boot && persisted_infrared_profile) {
-                // Infrared is an operating mode, not a boot profile. Do not
-                // restore a stale night profile when product policy is Day.
-                HAL_LOG_INFO("CameraDaemon: ignoring persisted infrared profile '%s'; default_mode=day",
-                             persisted_profile.c_str());
-                if (current == config_.infrared.infrared_profile) {
-                    std::string msg;
-                    if (!switch_profile("Daylight_Basic", &msg)) {
-                        HAL_LOG_ERROR("CameraDaemon: failed to restore Daylight_Basic from infrared profile: %s",
-                                      msg.c_str());
-                    }
-                    current = get_current_profile();
-                }
-                persist_profile_config(current);
-            } else if (!persisted_profile.empty() && persisted_profile != current) {
-                HAL_LOG_INFO("CameraDaemon: applying persisted profile '%s' (current '%s')",
-                             persisted_profile.c_str(), current.c_str());
-                std::string msg;
-                if (!switch_profile(persisted_profile, &msg)) {
-                    HAL_LOG_WARNING("CameraDaemon: replay profile switch to '%s' failed: %s; continuing with '%s'",
-                                    persisted_profile.c_str(), msg.c_str(), current.c_str());
-                }
-            } else {
-                HAL_LOG_INFO("CameraDaemon: persisted profile '%s' already active; no replay switch",
-                             persisted_profile.c_str());
-            }
-        }
-    }
+    // NOTE: the persisted-profile replay deliberately runs in run(), AFTER
+    // media_ops->start() brings the pipeline RUNNING — see the comment there.
 
 #ifdef HAS_GRPC
     start_grpc_server();
@@ -706,6 +871,26 @@ bool CameraDaemon::init(const DaemonConfig& config) {
 
     HAL_LOG_INFO("CameraDaemon: Initialization complete");
     return true;
+}
+
+// Map a persisted (or synthesized) profile name from the shared pre-per-lens
+// entry names to this lens's effective entry — the pure-name twin of the
+// substitution inside the boot replay block in run(). The race guard must
+// compare like with like: the on-disk snapshot keeps the generic name until
+// something re-persists it, which without this normalization would always
+// look like a concurrent change on an upgraded per-lens unit and silently
+// skip the replay (the unit would boot on the wrong lens's IQ tuning).
+static std::string normalize_persisted_profile_for_lens(
+    std::string name, const DaemonConfig& config) {
+    if (name == "Infrared_Basic" &&
+        config.infrared.infrared_profile == "Infrared_Basic_FG2009") {
+        return config.infrared.infrared_profile;
+    }
+    if (name == "Daylight_Basic" &&
+        config.media_daylight_profile != "Daylight_Basic") {
+        return config.media_daylight_profile;
+    }
+    return name;
 }
 
 void CameraDaemon::run() {
@@ -764,11 +949,170 @@ void CameraDaemon::run() {
         }
     }
 
+    // Reapply persisted active profile. Must run AFTER media_ops->start():
+    // switch_profile's post-switch frame verify requires a RUNNING pipeline.
+    // Earlier in boot (inside init()) the pipeline is built but NOT started —
+    // a switch there is a config-only swap that leaves the pipeline STOPPED
+    // (HAL switch_profile preserves the stopped state), so the verify gate can
+    // never see frames and every boot rolled the persisted profile back
+    // (observed on two devices: replay AND rollback both logged "no frames
+    // within 15s"). After start, the replay is an ordinary warm switch: the
+    // HAL does stop+start, frames flow, and the verify+rollback safety net
+    // actually protects the boot.
+    // The encoded/FD publishers are up by now (switch_profile tears down +
+    // rebuilds those consumers). gRPC is already serving here — the replay
+    // window has the same RPC visibility as any runtime profile switch, which
+    // the switch path's throttle/serialization already handles.
+    // GUARDED: read the HAL's current profile and only switch when the persisted
+    // name differs, so a clean boot whose YAML/default profile already matches
+    // does NOT rebuild the pipeline (avoids startup churn). A failed replay is
+    // logged + swallowed: the running default profile is still valid.
+    {
+        // A cold AI-ISP profile start (model load + DSP init) routinely takes
+        // longer than the 5s warm-switch budget; replaying a persisted profile
+        // with that budget rolls back to the default profile on every boot.
+        constexpr uint64_t kBootReplayVerifyBudgetMs = 15000;
+        std::string persisted_profile;
+        const bool have_persisted_profile = load_profile_config(&persisted_profile);
+        // Fresh unit, nothing persisted yet: the compiled-in default day
+        // profile is the standing intent — record it so the per-lens day
+        // mapping below can still resolve the lens variant on first boot.
+        if (!have_persisted_profile) {
+            persisted_profile = "Daylight_Basic";
+        }
+        if (have_persisted_profile ||
+            config_.media_daylight_profile != "Daylight_Basic") {
+            // Pre-per-lens images persisted the shared IR entry name. Map it
+            // to this lens's effective entry so the guard and the replay use
+            // the same name the daemon would switch to (and so the guard
+            // still recognizes it as an infrared profile to force day on
+            // boot, instead of replaying the other lens's IQ tuning).
+            if (persisted_profile == "Infrared_Basic" &&
+                config_.infrared.infrared_profile == "Infrared_Basic_FG2009") {
+                HAL_LOG_INFO("CameraDaemon: mapping persisted IR profile '%s' -> '%s' (per-lens)",
+                             persisted_profile.c_str(),
+                             config_.infrared.infrared_profile.c_str());
+                persisted_profile = config_.infrared.infrared_profile;
+            }
+            // Same mapping for the day profile: a pre-per-lens image (or the
+            // synthesized first-boot default above) carries the generic
+            // Daylight_Basic; map it to this lens's entry so the guard and
+            // the replay switch use the name the daemon would switch to.
+            if (persisted_profile == "Daylight_Basic" &&
+                config_.media_daylight_profile != "Daylight_Basic") {
+                HAL_LOG_INFO("CameraDaemon: mapping persisted day profile '%s' -> '%s' (per-lens)",
+                             persisted_profile.c_str(),
+                             config_.media_daylight_profile.c_str());
+                persisted_profile = config_.media_daylight_profile;
+            }
+            std::string current = get_current_profile();
+            const bool force_day_on_boot = config_.infrared.enabled &&
+                config_.infrared.default_mode != "infrared";
+            const bool persisted_infrared_profile =
+                persisted_profile == config_.infrared.infrared_profile;
+            // The replay switch must not race the fresh pipeline's first
+            // frames. Tearing the ISP input device down before it has
+            // delivered anything makes the vendor medialib's next start fail
+            // ("Failed to start ISP input device stream" -> -2815), and that
+            // failed start leaks a GStreamer bus watch which also kills the
+            // rollback switch (observed: forward AND rollback both dead
+            // ~25ms after start_pipeline OK). Once the initial pipeline is
+            // delivering frames the same switch is a routine warm switch
+            // (verified on-device: warm switch to the identical profile
+            // succeeds with ~4.5s interrupt).
+            const bool day_policy_ir_persisted =
+                force_day_on_boot && persisted_infrared_profile;
+            const bool will_replay_switch =
+                (day_policy_ir_persisted &&
+                 current == config_.infrared.infrared_profile) ||
+                (!day_policy_ir_persisted && !persisted_profile.empty() &&
+                 persisted_profile != current);
+            if (will_replay_switch &&
+                !verify_primary_stream_frames(10000)) {
+                // Skip the replay; do not push through. A switch before the
+                // pipeline's first coded frame recreates the -2815
+                // black-pipeline failure described above (and the leaked bus
+                // watch kills the rollback switch too). Staying on the
+                // running default profile is recoverable; the wedge is not.
+                HAL_LOG_ERROR("CameraDaemon: initial pipeline not delivering frames; "
+                              "skipping boot profile replay");
+            } else {
+                // The verify wait is unlocked and can last up to 10s, and
+                // gRPC has been serving since init(): a live SwitchProfile
+                // may have switched AND persisted a newer profile inside
+                // that window. Replaying the pre-wait snapshot would
+                // silently reverse that successful request (and re-persist
+                // the stale name), so stand down if the persisted profile
+                // moved during the gate.
+                std::string persisted_now;
+                if (load_profile_config(&persisted_now) &&
+                    normalize_persisted_profile_for_lens(persisted_now, config_) != persisted_profile) {
+                    HAL_LOG_INFO("CameraDaemon: persisted profile changed during the boot "
+                                 "replay gate ('%s' -> '%s'); leaving it in place",
+                                 persisted_profile.c_str(),
+                                 persisted_now.c_str());
+                } else {
+                    current = get_current_profile();
+                    if (force_day_on_boot && persisted_infrared_profile) {
+                        // Infrared is an operating mode, not a boot profile. Do not
+                        // restore a stale night profile when product policy is Day.
+                        HAL_LOG_INFO("CameraDaemon: ignoring persisted infrared profile '%s'; default_mode=day",
+                                     persisted_profile.c_str());
+                        if (current == config_.infrared.infrared_profile) {
+                            std::string msg;
+                            if (!switch_profile(config_.media_daylight_profile, &msg, kBootReplayVerifyBudgetMs)) {
+                                HAL_LOG_ERROR("CameraDaemon: failed to restore day profile '%s' from infrared profile: %s",
+                                              config_.media_daylight_profile.c_str(), msg.c_str());
+                            }
+                            current = get_current_profile();
+                        }
+                        persist_profile_config(current);
+                    } else if (!persisted_profile.empty() && persisted_profile != current) {
+                        HAL_LOG_INFO("CameraDaemon: applying persisted profile '%s' (current '%s')",
+                                     persisted_profile.c_str(), current.c_str());
+                        std::string msg;
+                        if (!switch_profile(persisted_profile, &msg, kBootReplayVerifyBudgetMs)) {
+                            HAL_LOG_WARNING("CameraDaemon: replay profile switch to '%s' failed: %s; continuing with '%s'",
+                                            persisted_profile.c_str(), msg.c_str(), current.c_str());
+                        }
+                    } else {
+                        HAL_LOG_INFO("CameraDaemon: persisted profile '%s' already active; no replay switch",
+                                     persisted_profile.c_str());
+                    }
+                }
+            }
+        }
+    }
+
+#ifdef HAS_GRPC
+    // Re-replay the persisted ISP config AFTER the pipeline start (and any boot
+    // profile switch above). The init()-time replay seeds the HAL + cache before
+    // the pipeline runs, but media start and switch_profile each rebuild the ISP
+    // firmware state from the profile's iq_settings — re-enabling the firmware
+    // auto algorithms (ACproc/AE/AWdrv) and resetting the manual picture controls —
+    // so the early replay is silently wiped (observed on-device: boot applies
+    // manual B/C/S, seconds later the kernel shows the ACproc auto fingerprint
+    // again and isp_cproc_enable back at its firmware default). Same ordering rule
+    // as the profile replay above: state that must survive a reboot is pushed
+    // after the last pipeline rebuild of the boot. Goes through the guarded
+    // reapply helper (ctx-liveness check vs a concurrent switch_profile rebuild);
+    // idempotent — the snapshot is re-persisted unchanged.
+    reapply_isp_config_after_pipeline_rebuild("boot: after pipeline start");
+#endif
+
     HAL_LOG_INFO("CameraDaemon: Running, streams active");
 
-    // Main loop: just wait for stop signal
+    // Main loop: wait for stop and sample video liveness at low frequency.
+    // The sampler snapshots a persistent stall and may request a rate-limited
+    // supervisor recovery when both raw and encoded paths have stopped.
+    auto next_diagnostic_poll = std::chrono::steady_clock::now();
     while (running_.load()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= next_diagnostic_poll) {
+            poll_pipeline_stall_diagnostics();
+            next_diagnostic_poll = now + kPipelineDiagnosticPollInterval;
+        }
     }
 
     HAL_LOG_INFO("CameraDaemon: Stop signal received");
@@ -786,6 +1130,7 @@ void CameraDaemon::init_isp_cache() {
     if (isp_ops && ctx && isp_ops->get_current_image_config) {
         if (isp_ops->get_current_image_config(ctx, &cached_isp_state_) >= 0) {
             isp_state_initialized_ = true;
+            isp_cache_synthetic_ = false;
             HAL_LOG_INFO("CameraDaemon: ISP cache initialized from HAL");
             return;
         }
@@ -807,10 +1152,65 @@ void CameraDaemon::init_isp_cache() {
     cached_isp_state_.exposure_config.exposure_time_us = 0;
     cached_isp_state_.exposure_config.gain = 0;
     isp_state_initialized_ = true;
-    HAL_LOG_INFO("CameraDaemon: ISP cache initialized with defaults");
+    // Fallback defaults are guesses, not hardware state: equality against
+    // this cache must not skip HAL writes (see update_isp_settings dedup).
+    isp_cache_synthetic_ = true;
+    HAL_LOG_INFO("CameraDaemon: ISP cache initialized with synthetic defaults (HAL read unavailable)");
 }
 
-bool CameraDaemon::update_isp_settings(const aipc::camera::ISPUpdateRequest& request) {
+// --- ISP update same-value dedup -------------------------------------------
+// Every HAL set call is heavyweight: full V4L2 control writes, a medialib
+// auto-algorithm-block re-application, and a config persist to disk. The web
+// form is a single-field PUT behind a 300ms debounce, so repeated saves and
+// panel re-entries re-send values that are already applied; under load those
+// stacked no-op sets were enough to blow the 10s gRPC deadline. Each group
+// below is skipped entirely when every explicitly-requested (has_xxx) field
+// equals the cached applied state.
+static bool isp_manual_group_changed(const aipc::camera::ISPUpdateRequest& request,
+                                     const HalIspManualConfig& cur) {
+    // An explicit manual_mode field always re-applies the whole group (mode +
+    // cached B/C/S/Sh). The web switch PUTs {manual_mode} alone; if the cache
+    // has diverged from HAL state (pipeline rebuild re-enabled the firmware
+    // auto algorithms while the cache kept the tuned values), equal-value
+    // dedup would return success without touching the hardware — the toggle
+    // would visibly do nothing until the user drags a slider. Toggles are
+    // rare single PUTs, so the stacked-no-op relief the dedup exists for is
+    // unaffected.
+    if (request.has_manual_mode()) return true;
+    if (request.has_brightness()  && request.brightness()  != cur.brightness)   return true;
+    if (request.has_contrast()    && request.contrast()    != cur.contrast)     return true;
+    if (request.has_saturation()  && request.saturation()  != cur.saturation)   return true;
+    if (request.has_sharpness()   && request.sharpness()   != cur.sharpness)    return true;
+    return false;
+}
+
+static bool isp_exposure_group_changed(const aipc::camera::ISPUpdateRequest& request,
+                                       const HalIspExposureConfig& cur) {
+    if (request.has_auto_exposure()    && request.auto_exposure()    != cur.auto_exposure)    return true;
+    if (request.has_backlight()        && request.backlight()        != cur.backlight)        return true;
+    if (request.has_exposure_time_us() && request.exposure_time_us() != cur.exposure_time_us) return true;
+    if (request.has_gain()             && request.gain()             != cur.gain)             return true;
+    return false;
+}
+
+static bool isp_image_group_changed(const aipc::camera::ISPUpdateRequest& request,
+                                    const HalIspImageConfig& cur) {
+    if (request.has_noise_reduction() && request.noise_reduction() != cur.noise_reduction) return true;
+    if (request.has_wdr_value()       && request.wdr_value()       != cur.wdr_value)       return true;
+    if (request.has_powerline_freq()  && static_cast<HalIspPowerFreq>(request.powerline_freq()) != cur.pwr_freq) return true;
+    if (request.has_awb_index()       && request.awb_index()       != cur.awb_idx)         return true;
+    return false;
+}
+
+bool CameraDaemon::update_isp_settings(const aipc::camera::ISPUpdateRequest& request,
+                                       bool force_apply) {
+    // gRPC sync handlers run on the default thread pool, so concurrent ISP
+    // PUTs (web double-fire, ONVIF racing the web) enter here in parallel.
+    // Serialize the whole compare-apply-persist sequence: without this, a
+    // request arriving while another blocks inside set_*_config would dedup
+    // against a not-yet-updated cache and silently drop the newer value.
+    std::lock_guard<std::mutex> isp_guard(isp_update_mu_);
+
     auto* isp_ops = hal_loader_ ? hal_loader_->isp() : nullptr;
     if (!isp_ops) {
         HAL_LOG_WARNING("CameraDaemon: ISP ops not available");
@@ -826,10 +1226,21 @@ bool CameraDaemon::update_isp_settings(const aipc::camera::ISPUpdateRequest& req
     // Initialize cache on first call (may have missed in init if HAL wasn't ready)
     if (!isp_state_initialized_) init_isp_cache();
 
+    // Turning manual picture mode back on must restore the complete cached ISP
+    // state, not just B/C/S/Sh.  While manual mode is off, the firmware's
+    // automatic AE/ACproc/Auto-WDR blocks can change exposure and WDR controls.
+    // Reapplying only the manual group would freeze those momentary values and
+    // make identical off -> on cycles produce different pictures.
+    const bool replay_dependent_groups = request.has_manual_mode() && request.manual_mode();
+
     // Apply manual tuning — use has_xxx() to detect explicitly-set fields
     // This correctly handles value=0 (e.g., brightness=0) as a valid setting
-    if (request.has_manual_mode() || request.has_brightness() || request.has_contrast()
-        || request.has_saturation() || request.has_sharpness()) {
+    const bool manual_requested = request.has_manual_mode() || request.has_brightness()
+        || request.has_contrast() || request.has_saturation() || request.has_sharpness();
+    const bool manual_changed = manual_requested
+        && (force_apply || isp_cache_synthetic_
+            || isp_manual_group_changed(request, cached_isp_state_.manual_config));
+    if (manual_changed) {
         HalIspManualConfig mc = cached_isp_state_.manual_config;
         if (request.has_manual_mode())  mc.manual_state = request.manual_mode();
         if (request.has_brightness())    mc.brightness   = request.brightness();
@@ -844,11 +1255,18 @@ bool CameraDaemon::update_isp_settings(const aipc::camera::ISPUpdateRequest& req
         cached_isp_state_.manual_config = mc;
         HAL_LOG_INFO("CameraDaemon: Manual config applied: mode=%d B=%d C=%d S=%d Sh=%d",
                      mc.manual_state, mc.brightness, mc.contrast, mc.saturation, mc.sharpness);
+    } else if (manual_requested) {
+        HAL_LOG_INFO("CameraDaemon: Manual config no-op (requested values already applied), skipping HAL");
     }
 
     // Apply exposure config
-    if (request.has_auto_exposure() || request.has_backlight()
-        || request.has_exposure_time_us() || request.has_gain()) {
+    const bool exposure_requested = replay_dependent_groups
+        || request.has_auto_exposure() || request.has_backlight()
+        || request.has_exposure_time_us() || request.has_gain();
+    const bool exposure_changed = exposure_requested
+        && (force_apply || replay_dependent_groups || isp_cache_synthetic_
+            || isp_exposure_group_changed(request, cached_isp_state_.exposure_config));
+    if (exposure_changed) {
         HalIspExposureConfig ec = cached_isp_state_.exposure_config;
         if (request.has_auto_exposure())    ec.auto_exposure   = request.auto_exposure();
         if (request.has_backlight())        ec.backlight       = request.backlight();
@@ -862,11 +1280,18 @@ bool CameraDaemon::update_isp_settings(const aipc::camera::ISPUpdateRequest& req
         cached_isp_state_.exposure_config = ec;
         HAL_LOG_INFO("CameraDaemon: Exposure config applied: AE=%d BL=%d ET=%d G=%d",
                      ec.auto_exposure, ec.backlight, ec.exposure_time_us, ec.gain);
+    } else if (exposure_requested) {
+        HAL_LOG_INFO("CameraDaemon: Exposure config no-op (requested values already applied), skipping HAL");
     }
 
     // Apply full image config (noise reduction, WDR, powerline freq, AWB)
-    if (request.has_noise_reduction() || request.has_wdr_value()
-        || request.has_powerline_freq() || request.has_awb_index()) {
+    const bool image_requested = replay_dependent_groups
+        || request.has_noise_reduction() || request.has_wdr_value()
+        || request.has_powerline_freq() || request.has_awb_index();
+    const bool image_changed = image_requested
+        && (force_apply || replay_dependent_groups || isp_cache_synthetic_
+            || isp_image_group_changed(request, cached_isp_state_));
+    if (image_changed) {
         HalIspImageConfig ic = cached_isp_state_;
         if (request.has_noise_reduction()) ic.noise_reduction = request.noise_reduction();
         if (request.has_wdr_value())       ic.wdr_value       = request.wdr_value();
@@ -884,7 +1309,29 @@ bool CameraDaemon::update_isp_settings(const aipc::camera::ISPUpdateRequest& req
         HAL_LOG_INFO("CameraDaemon: Image config applied: NR=%d WDR=%d PF=%d AWB=%d",
                      cached_isp_state_.noise_reduction, cached_isp_state_.wdr_value,
                      (int)cached_isp_state_.pwr_freq, cached_isp_state_.awb_idx);
+    } else if (image_requested) {
+        HAL_LOG_INFO("CameraDaemon: Image config no-op (requested values already applied), skipping HAL");
     }
+
+    // Pure no-op request: every requested value already matches the applied
+    // state — nothing was sent to HAL, so there is nothing new to apply.
+    // Never taken on force_apply replays: those re-push onto rebuilt hardware
+    // regardless of cache equality. A dirty persist mirror still gets retried
+    // here: the in-memory state is unchanged, but the file is stale.
+    if (!force_apply && !manual_changed && !exposure_changed && !image_changed) {
+        HAL_LOG_INFO("CameraDaemon: ISP update no-op (all requested values already applied)");
+#ifdef HAS_GRPC
+        if (isp_persist_dirty_ && persist_isp_config()) {
+            isp_persist_dirty_ = false;
+            HAL_LOG_INFO("CameraDaemon: ISP mirror retry succeeded");
+        }
+#endif
+        return true;
+    }
+
+    // At least one group wrote through to HAL: the cache now mirrors real
+    // hardware state, so future same-value comparisons are meaningful.
+    isp_cache_synthetic_ = false;
 
     // Persist the full ISP snapshot (cached_isp_state_ as updated above) so the
     // web-tuned values survive restart/deploy/OS-upgrade. Best-effort: a failure
@@ -893,7 +1340,7 @@ bool CameraDaemon::update_isp_settings(const aipc::camera::ISPUpdateRequest& req
     // headers) live under HAS_GRPC, so the call is guarded to match (same pattern
     // as persist_privacy_mask_config / persist_transform_config).
 #ifdef HAS_GRPC
-    persist_isp_config();
+    isp_persist_dirty_ = !persist_isp_config();
 #endif
     return true;
 }
@@ -956,6 +1403,45 @@ bool CameraDaemon::get_transform_config(aipc::camera::TransformConfig& config) {
     return true;
 }
 
+// Encoder treated as stalled after this long without an encoded packet:
+// force_idr on a non-consuming pipeline blocks inside medialib indefinitely,
+// and a stalled stream cannot comply with the request anyway.
+constexpr uint64_t kStalledEncoderSkipMs = 3000;
+
+// RAII wrapper for EncoderManager's rebuild gate (HIGH-2): while set,
+// force_keyframe() returns -1 instead of touching FROM_MEDIA codec contexts
+// that MediaLibrary may be freeing during a pipeline stop->reinit->start
+// window. release() drops the gate once resync repopulated the contexts.
+class RebuildGateGuard {
+public:
+    explicit RebuildGateGuard(EncoderManager* mgr) : mgr_(mgr) {
+        if (mgr_) {
+            mgr_->set_rebuild_active(true);
+            // Media reinit frees borrowed FROM_MEDIA ctxs without going
+            // through destroy(): drain calls already inside the HAL first.
+            drained_ = mgr_->wait_keyframe_calls_drained();
+        }
+    }
+    ~RebuildGateGuard() { release(); }
+    RebuildGateGuard(const RebuildGateGuard&) = delete;
+    RebuildGateGuard& operator=(const RebuildGateGuard&) = delete;
+    void release() {
+        if (mgr_) {
+            mgr_->set_rebuild_active(false);
+            mgr_ = nullptr;
+        }
+    }
+    // False when the drain timed out: a force_keyframe() call is wedged
+    // inside the HAL still occupying a codec ctx, and the media reinit this
+    // guard was raised for MUST be aborted — proceeding would free the ctx
+    // mid-call (use-after-free), exactly what the gate exists to prevent.
+    // Every guard site checks this before touching the pipeline.
+    bool ok() const { return drained_; }
+private:
+    EncoderManager* mgr_;
+    bool drained_ = true;
+};
+
 bool CameraDaemon::set_transform_config(const aipc::camera::TransformConfig& config,
                                         bool* persisted_ok) {
     // Out-param starts false so every early-return path below reads as "not
@@ -995,6 +1481,11 @@ bool CameraDaemon::set_transform_config(const aipc::camera::TransformConfig& con
     // stalling the data path and the AB-BA with on_packet — same dance as
     // switch_profile.
     std::unique_lock<std::shared_mutex> lock(op_mu_);
+    // The transform reinit below can rebuild the medialib pipeline and
+    // reallocate the video context the auto-iris monitor samples exposure
+    // through — pause it for the whole function (RAII: every exit path,
+    // including the ones that rebind AF, resumes it).
+    AutoIrisMediaPause auto_iris_media_pause(this);
 
     // Preserve privacy-mask and other image settings. The transform request
     // only owns rotation/flip/dewarp/grayscale/DIS/EIS; zero-initializing this
@@ -1055,6 +1546,50 @@ bool CameraDaemon::set_transform_config(const aipc::camera::TransformConfig& con
     // holding old encoder contexts — same reason switch_profile pre-stops before
     // its HAL switch. They are restarted on every successful rotation path below.
     const bool rotation_changed = (ic.rotation_angle != old_rotation);
+
+    // Gate force_keyframe() and DRAIN before ANY consumer stop below: the
+    // publisher's stop() joins the keyframe worker, and a worker blocked
+    // inside a wedged force_idr would hang that join forever — the bounded
+    // drain here is what turns the hang into a clean abort.
+    RebuildGateGuard rebuild_gate(encoder_mgr_.get());
+    if (!rebuild_gate.ok()) {
+        // Transform not applied; pipeline and consumers untouched.
+        remap_privacy_mask_flip(&cached_pm_items_, new_flip, old_flip);
+        HAL_LOG_ERROR("CameraDaemon: transform change aborted — keyframe call wedged in HAL");
+        return false;
+    }
+
+    // Gate the encoder auto-feed BEFORE the rebuild below. The rebuilt
+    // pipeline's freshly allocated CMA pools read as zero-filled NV12 (which
+    // decodes green) until the DSP produces real pixels, and a startup race
+    // can encode those first buffers — the probabilistic green flash on
+    // rotation. With feeding gated, nothing is encoded until the post-rebuild
+    // tail arms every rebuilt encoder for an IDR and releases the gate, so the
+    // first encoded frame is a keyframe off stable pixels. Same protocol as
+    // the stream-add tail. Harmless on the in-place path: the gate is released
+    // right after the HAL call returns.
+    bool feed_gated = false;
+    auto release_feed_gate = [&]() {
+        if (!feed_gated) return;
+        if (media_ops->set_encoder_auto_feed(media_ctx_, true) < 0) {
+            HAL_LOG_ERROR("CameraDaemon: transform feed-gate release FAILED — "
+                          "encoders starved until the next transform");
+        } else {
+            HAL_LOG_INFO("CameraDaemon: encoder auto-feed resumed after transform");
+        }
+        feed_gated = false;
+    };
+    if (encoder_auto_feed_enabled_.load() && media_ops->set_encoder_auto_feed) {
+        if (media_ops->set_encoder_auto_feed(media_ctx_, false) >= 0) {
+            feed_gated = true;
+            HAL_LOG_INFO("CameraDaemon: encoder auto-feed gated for transform "
+                         "(first-frame IDR arming)");
+        } else {
+            HAL_LOG_WARNING("CameraDaemon: transform feed gate failed; "
+                            "first frames go out ungated");
+        }
+    }
+
     if (rotation_changed) {
 #ifdef HAS_GRPC
         if (autofocus_controller_) {
@@ -1074,6 +1609,9 @@ bool CameraDaemon::set_transform_config(const aipc::camera::TransformConfig& con
     // are stopped, so no callbacks fire (mirrors switch_profile).
     lock.unlock();
 
+    // Gate force_keyframe() across the medialib reinit this call may
+    // perform (rotation / flip fallback frees borrowed codec contexts);
+    // raised and drained above, before the consumer stops.
     int ret = media_ops->dynamic_change_image_config(media_ctx_, &ic);
     const bool full_reinit = (ret == HAL_REINIT_PERFORMED);
 
@@ -1081,12 +1619,28 @@ bool CameraDaemon::set_transform_config(const aipc::camera::TransformConfig& con
         // Restore display-space coordinates when the transform was rejected.
         remap_privacy_mask_flip(&cached_pm_items_, new_flip, old_flip);
         HAL_LOG_ERROR("CameraDaemon: dynamic_change_image_config failed: %d", ret);
+        // Pipeline rejected/unchanged: encoders must resume feeding.
+        release_feed_gate();
         // If we pre-stopped consumers for a rotation, restart them on the
         // (rejected/unchanged) pipeline so we don't leave the streams drained.
         if (rotation_changed) {
             restart_data_consumers();
         }
         return false;
+    }
+
+    if (full_reinit && feed_gated && media_ops->set_encoder_auto_feed) {
+        /* A conforming HAL preserves the gate across a full rebuild. Reassert
+         * it defensively before any state replay, both for older HAL plugins
+         * and to keep this boundary safe if a future reinit path replaces its
+         * private runtime state. The Hailo implementation now also preserves
+         * the gate before reconnecting callbacks, which closes the earlier
+         * return-to-caller race this check alone could not cover. */
+        const int gate_ret = media_ops->set_encoder_auto_feed(media_ctx_, false);
+        if (gate_ret < 0) {
+            HAL_LOG_WARNING("CameraDaemon: failed to reassert transform feed gate "
+                            "after full reinit: %d", gate_ret);
+        }
     }
 
     // Cache the applied values so they can be restored after a pipeline rebuild
@@ -1141,10 +1695,50 @@ bool CameraDaemon::set_transform_config(const aipc::camera::TransformConfig& con
         // (read) — they run with op_mu_ released (consumers stopped), matching
         // switch_profile.
         resync_encoders_from_media_pipeline();
+        // The rebuilt MediaLibrary owns brand-new video contexts
+        // (rotation_full_reinit frees every old HalVideoContext), but
+        // video_source_ still caches the freed pointer. Rebind it before the
+        // replays below — the ISP replay writes through video_ctx() and its
+        // liveness check would otherwise fail-soft, leaving the web-tuned ISP
+        // values stuck at profile defaults until the next stream layout
+        // change or boot. Same rebind-then-replay order as the stream-add
+        // tail.
+        resync_video_source_from_media_pipeline("transform reinit");
+        // Geometry may have changed (portrait swap) — update daemon-side
+        // config_.streams/config_.encoders dims from the fresh HAL contexts
+        // so the web UI, YAML persistence, and any subsequent reconfigure
+        // start from the real layout instead of the pre-rotation one.
+        reconcile_stream_dims_from_media_pipeline("transform reinit");
+        rebuild_gate.release();  // contexts repopulated after full reinit
 #ifdef HAS_GRPC
         reapply_osd_config_after_pipeline_rebuild("transform reinit");
         reapply_isp_config_after_pipeline_rebuild("transform reinit");
 #endif
+        // Arm every rebuilt encoder for a clean first frame while feeding is
+        // still gated, then release the gate: the first frontend buffer after
+        // the rebuild is encoded as an IDR from the replayed, stable pipeline
+        // state instead of a possibly-zeroed startup buffer. Mirrors the
+        // stream-add tail.
+        {
+            std::vector<std::string> rebuilt_encoder_ids;
+            {
+                std::shared_lock<std::shared_mutex> map_lock(op_mu_);
+                rebuilt_encoder_ids.reserve(encoder_name_map_.size());
+                for (const auto& [media_id, config_name] : encoder_name_map_) {
+                    (void)config_name;
+                    rebuilt_encoder_ids.push_back(media_id);
+                }
+            }
+            for (const auto& media_id : rebuilt_encoder_ids) {
+                const int kf = encoder_mgr_ ? encoder_mgr_->force_keyframe(media_id) : -1;
+                if (kf < 0) {
+                    HAL_LOG_WARNING("CameraDaemon: force keyframe for %s after "
+                                    "transform reinit failed: %d",
+                                    media_id.c_str(), kf);
+                }
+            }
+        }
+        release_feed_gate();
         restart_data_consumers();
 
         // Whole-pipeline rebuild: every stream's frame generation restarted.
@@ -1186,6 +1780,9 @@ bool CameraDaemon::set_transform_config(const aipc::camera::TransformConfig& con
         reapply_osd_config_after_pipeline_rebuild("transform rotation");
         reapply_isp_config_after_pipeline_rebuild("transform rotation");
 #endif
+        // In-place stop→reconfigure→start: same zeroed-first-buffer exposure,
+        // ungated here (encoder contexts survived; no re-arm needed).
+        release_feed_gate();
         restart_data_consumers();
 
         // Verify the in-place rotation actually produces frames. The in-place
@@ -1208,6 +1805,10 @@ bool CameraDaemon::set_transform_config(const aipc::camera::TransformConfig& con
         }
         HAL_LOG_INFO("CameraDaemon: transform rotation completed without full reinit; consumers restarted");
     }
+
+    // Light in-place path (flip/dewarp/grayscale/DIS/EIS — no pipeline restart):
+    // nothing was armed, just resume feeding.
+    release_feed_gate();
 
     HAL_LOG_INFO("CameraDaemon: Transform config applied: rot=%d flip=%d dewarp=%d gray=%d dis=%d eis=%d",
                  (int)ic.rotation_angle, (int)ic.flip_direction, ic.dewarp, ic.grayscale, ic.dis, ic.eis);
@@ -1618,6 +2219,31 @@ void CameraDaemon::restore_image_config_if_cached() {
         HAL_LOG_WARNING("CameraDaemon: cannot restore image config — media ops unavailable");
         return;
     }
+
+    /* Cascade guard: if the cached rotation disagrees with the pipeline's
+     * current rotation, replaying the cache through
+     * dynamic_change_image_config dispatches as a "rotation change" in the
+     * HAL and triggers a SECOND full rotation_full_reinit inside what the
+     * caller thinks is a passive state-replay step. The pipeline was just
+     * rebuilt and is authoritative — adopt its rotation into the cache and
+     * warn instead of forcing the stale value onto the fresh pipeline.
+     * (The layout-poisoning bug produced exactly this scenario: a stale
+     * rot=3 replayed onto a rot=2 pipeline, swapping all stream dims.) */
+    if (media_ops->get_current_config) {
+        HalMediaConfig cur{};
+        if (media_ops->get_current_config(media_ctx_, &cur) == 0) {
+            if (cur.image_config.rotation_angle != last_image_config_.rotation_angle) {
+                HAL_LOG_WARNING("CameraDaemon: restore_image_config_if_cached: cached rot=%d "
+                                "!= pipeline rot=%d — adopting pipeline value to avoid "
+                                "cascading rotation_full_reinit (stale cache from a "
+                                "pre-rebuild state)",
+                                (int)last_image_config_.rotation_angle,
+                                (int)cur.image_config.rotation_angle);
+                last_image_config_.rotation_angle = cur.image_config.rotation_angle;
+            }
+        }
+    }
+
     int ret = media_ops->dynamic_change_image_config(media_ctx_, &last_image_config_);
     if (ret < 0) {
         HAL_LOG_ERROR("CameraDaemon: restore image config after reinit failed: %d", ret);
@@ -2350,6 +2976,14 @@ bool CameraDaemon::reconfigure_encoder(const aipc::camera::EncoderReconfigReques
         bool need_pipeline_restart = has_dimension_change ||
                                      (request.fps() > 0 && request.fps() != target_before.fps) ||
                                      !request.codec().empty();
+        // Pipeline stop-start reallocates the video context the auto-iris
+        // monitor samples exposure through — pause it across the rebuild
+        // (RAII: the failure returns that rebind AF resume it too). Hot
+        // bitrate/GOP-only changes keep the monitor running.
+        std::unique_ptr<AutoIrisMediaPause> auto_iris_media_pause;
+        if (need_pipeline_restart) {
+            auto_iris_media_pause = std::make_unique<AutoIrisMediaPause>(this);
+        }
         std::vector<std::string> feed_stream_ids;
         if (encoder_auto_feed_enabled_.load()) {
             feed_stream_ids.reserve(config_.encoders.size());
@@ -2372,6 +3006,23 @@ bool CameraDaemon::reconfigure_encoder(const aipc::camera::EncoderReconfigReques
         // and call output_fn_ which takes op_mu_ (read).  Same AB-BA deadlock
         // pattern as remove_stream / reconfigure_pipeline.
 
+        // Gate force_keyframe() and DRAIN BEFORE the AF stop below: on a
+        // wedged force_idr the bounded drain times out and this reconfigure
+        // refuses with NOTHING stopped — AF must still be running in that
+        // case. (The keyframe request callbacks take enc_name_mu_, not
+        // op_mu_, so waiting for the drain here under op_mu_ cannot starve
+        // it.) The gate then stays up across the stop->override->start
+        // window: MediaLibrary frees the borrowed FROM_MEDIA codec contexts
+        // while EncoderManager still points at them; RAII clears it on every
+        // exit path, released right after resync repopulates the contexts.
+        RebuildGateGuard rebuild_gate(encoder_mgr_.get());
+        if (!rebuild_gate.ok()) {
+            HAL_LOG_ERROR("CameraDaemon: encoder reconfigure aborted — keyframe call wedged in HAL");
+            response.set_success(false);
+            response.set_message("Encoder keyframe request is wedged; reconfigure aborted, retry after the encoder recovers");
+            return false;
+        }
+
         // Stop AF before pipeline restart — the video source goes away during
         // stop/start and any in-flight AF job would time out or read stale frames.
         if (need_pipeline_restart && autofocus_controller_) {
@@ -2381,6 +3032,30 @@ bool CameraDaemon::reconfigure_encoder(const aipc::camera::EncoderReconfigReques
 
         lock.unlock();
 
+        const bool can_gate_auto_feed =
+            encoder_auto_feed_enabled_.load() && media_ops->set_encoder_auto_feed;
+        auto set_auto_feed_after_reconfigure = [&](bool enable, const char* phase) {
+            if (!can_gate_auto_feed) return;
+            int ar = media_ops->set_encoder_auto_feed(media_ctx_, enable);
+            if (ar < 0) {
+                HAL_LOG_WARNING("CameraDaemon: set_encoder_auto_feed(%s) %s failed: %d",
+                                enable ? "true" : "false", phase, ar);
+                return;
+            }
+            if (enable && media_ops->set_encoder_auto_feed_for_stream) {
+                for (const auto& sid : feed_stream_ids) {
+                    int sr2 = media_ops->set_encoder_auto_feed_for_stream(
+                        media_ctx_, sid.c_str(), true);
+                    if (sr2 < 0) {
+                        HAL_LOG_WARNING("CameraDaemon: set_encoder_auto_feed_for_stream(%s,true) %s failed: %d",
+                                        sid.c_str(), phase, sr2);
+                    }
+                }
+            }
+        };
+
+        // (rebuild gate raised + drained above, before the AF stop —
+        // see RebuildGateGuard rebuild_gate near the pipeline-restart check)
         if (need_pipeline_restart && media_ops->stop) {
             HAL_LOG_INFO("CameraDaemon: Stopping pipeline for encoder reconfigure (dimension/fps/codec change)");
             int stop_ret = media_ops->stop(media_ctx_);
@@ -2390,6 +3065,9 @@ bool CameraDaemon::reconfigure_encoder(const aipc::camera::EncoderReconfigReques
                 response.set_message("Pipeline stop failed: " + std::to_string(stop_ret));
                 return false;
             }
+            // Keep the rebuilt encoders from consuming default-IQ frames. ISP
+            // controls can only be replayed after the new video contexts exist.
+            set_auto_feed_after_reconfigure(false, "before encoder reconfigure");
         }
 
         HalStreamOverrideBatch batch = {};
@@ -2409,6 +3087,8 @@ bool CameraDaemon::reconfigure_encoder(const aipc::camera::EncoderReconfigReques
                 int sr = media_ops->start(media_ctx_);
                 if (sr < 0) {
                     HAL_LOG_ERROR("CameraDaemon: Pipeline restart after override failure also failed: %d", sr);
+                } else {
+                    set_auto_feed_after_reconfigure(true, "after override failure recovery");
                 }
             }
             // Attempt to recover AF after failed override
@@ -2432,11 +3112,19 @@ bool CameraDaemon::reconfigure_encoder(const aipc::camera::EncoderReconfigReques
                     autofocus_controller_->update_video_context(video_source_->video_ctx());
                     autofocus_controller_->start();
                 }
+                // Re-enable auto feed: the gate set "before encoder reconfigure" would
+                // otherwise stay latched forever on this failure path (mirrors the
+                // success path's "after ISP replay" re-enable).
+                set_auto_feed_after_reconfigure(true, "after failed pipeline restart");
                 response.set_success(false);
                 response.set_message("Pipeline restart failed: " + std::to_string(sr));
                 response.set_interrupt_ms(interrupt_ms);
                 return false;
             }
+            // A full MediaLibrary reinit resets auto-feed to true and may have
+            // started the pipeline inside override_stream_params(). Close that
+            // window again before replaying the tuned ISP state.
+            set_auto_feed_after_reconfigure(false, "before ISP replay");
             // Pipeline restart = every stream's frame generation restarted.
             // Bump the overlay epoch per encoder stream so app commands
             // tagged to the old generation are rejected (and its layers
@@ -2449,36 +3137,39 @@ bool CameraDaemon::reconfigure_encoder(const aipc::camera::EncoderReconfigReques
                     }
                 }
             }
-            // Some HAL/MediaLibrary paths reset feed mode after stop/start.
-            // Restore auto-feed so encoded sockets continue producing packets.
-            if (encoder_auto_feed_enabled_.load() && media_ops->set_encoder_auto_feed) {
-                int ar = media_ops->set_encoder_auto_feed(media_ctx_, true);
-                if (ar < 0) {
-                    HAL_LOG_WARNING("CameraDaemon: set_encoder_auto_feed(true) after reconfigure failed: %d", ar);
-                } else {
-                    HAL_LOG_INFO("CameraDaemon: Restored encoder auto-feed after reconfigure");
-                    if (media_ops->set_encoder_auto_feed_for_stream) {
-                        for (const auto& sid : feed_stream_ids) {
-                            int sr2 = media_ops->set_encoder_auto_feed_for_stream(media_ctx_, sid.c_str(), true);
-                            if (sr2 < 0) {
-                                HAL_LOG_WARNING("CameraDaemon: set_encoder_auto_feed_for_stream(%s,true) failed after reconfigure: %d",
-                                                sid.c_str(), sr2);
-                            }
-                        }
+            // A codec/layout change may fully recreate MediaLibrary. Both the
+            // video and codec contexts are borrowed from that instance, so
+            // refresh VideoSource before replaying ISP state or handing its
+            // primary context back to autofocus.
+            const bool video_source_rebound =
+                resync_video_source_from_media_pipeline("encoder reconfigure restart");
+            resync_encoders_from_media_pipeline();
+            rebuild_gate.release();  // codec contexts repopulated
+            reapply_isp_config_after_pipeline_rebuild("encoder reconfigure restart");
+            reapply_osd_config_after_pipeline_rebuild("encoder reconfigure restart");
+
+            // Only publish frames after the tuned ISP state is live. Force the
+            // first released frame to be an IDR so no decoder can inherit a
+            // reference chain from the pre-reconfigure generation.
+            if (encoder_mgr_) {
+                for (const auto& sid : feed_stream_ids) {
+                    int kf = encoder_mgr_->force_keyframe(sid);
+                    if (kf < 0) {
+                        HAL_LOG_WARNING("CameraDaemon: force keyframe for %s after reconfigure failed: %d",
+                                        sid.c_str(), kf);
                     }
                 }
             }
-            // MediaLibrary may reallocate codec contexts after restart.
-            // Rebind encoder manager contexts to avoid stale handles.
-            resync_encoders_from_media_pipeline();
-            reapply_osd_config_after_pipeline_rebuild("encoder reconfigure restart");
-            reapply_isp_config_after_pipeline_rebuild("encoder reconfigure restart");
+            set_auto_feed_after_reconfigure(true, "after ISP replay");
 
             // Refresh AF video context — the stop/start cycle may have
             // reallocated internal video contexts.
-            if (autofocus_controller_) {
+            if (autofocus_controller_ && video_source_rebound) {
                 autofocus_controller_->update_video_context(video_source_->video_ctx());
                 autofocus_controller_->start();
+            } else if (autofocus_controller_) {
+                HAL_LOG_WARNING("CameraDaemon: autofocus remains stopped after encoder "
+                                "reconfigure because VideoSource rebind failed");
             }
         }
 
@@ -2494,6 +3185,19 @@ bool CameraDaemon::reconfigure_encoder(const aipc::camera::EncoderReconfigReques
             if (request.fps() > 0) ec.fps = request.fps();
             if (request.gop() > 0) ec.gop = request.gop();
             break;
+        }
+        // A codec switch leaves the encoded publisher advertising the old codec:
+        // new socket clients gate on a keyframe flagged for the old codec and
+        // starve (e.g. H.264 -> H.265). add_stream() is idempotent - it replaces
+        // the existing entry (socket + clients), like init_encoded_publisher.
+        if (!request.codec().empty() && request.codec() != target_before.codec && encoded_pub_) {
+            const auto& ec = config_.encoders[target_idx];
+            EncodedPublisher::StreamConfig sc;
+            sc.name = ec.stream_name;
+            sc.codec = ec.codec;
+            sc.width = ec.width;
+            sc.height = ec.height;
+            encoded_pub_->add_stream(sc, config_.encoded_pub_dir);
         }
         lock.unlock();
 
@@ -2544,6 +3248,19 @@ bool CameraDaemon::reconfigure_encoder(const aipc::camera::EncoderReconfigReques
     if (request.bitrate_bps() > 0) config_.encoders[target_idx].bitrate = request.bitrate_bps();
     if (request.fps() > 0) config_.encoders[target_idx].fps = request.fps();
     if (request.gop() > 0) config_.encoders[target_idx].gop = request.gop();
+    // A codec switch leaves the encoded publisher advertising the old codec:
+    // new socket clients gate on a keyframe flagged for the old codec and
+    // starve (e.g. H.264 -> H.265). add_stream() is idempotent - it replaces
+    // the existing entry (socket + clients), like init_encoded_publisher.
+    if (!request.codec().empty() && request.codec() != target_before.codec && encoded_pub_) {
+        const auto& ec = config_.encoders[target_idx];
+        EncodedPublisher::StreamConfig sc;
+        sc.name = ec.stream_name;
+        sc.codec = ec.codec;
+        sc.width = ec.width;
+        sc.height = ec.height;
+        encoded_pub_->add_stream(sc, config_.encoded_pub_dir);
+    }
 
     HAL_LOG_INFO("CameraDaemon: Reconfigured encoder %s (interrupt: %ums)",
                  stream_name.c_str(), interrupt_ms);
@@ -3081,7 +3798,9 @@ bool CameraDaemon::reapply_isp_config_after_pipeline_rebuild(const char* reason)
         return true;
     }
 
-    if (!update_isp_settings(persisted)) {
+    // force_apply: the rebuild reloaded profile defaults into the ISP while
+    // the cache (and this persisted snapshot) still hold the web-tuned values.
+    if (!update_isp_settings(persisted, /*force_apply=*/true)) {
         HAL_LOG_WARNING("CameraDaemon: ISP replay after %s failed",
                         reason ? reason : "pipeline rebuild");
         return false;
@@ -3488,7 +4207,11 @@ void CameraDaemon::build_isp_request_from_cache(aipc::camera::ISPUpdateRequest* 
 // Persist the full ISP snapshot (cached_isp_state_) atomically (tmp + rename).
 // Best-effort: a failure logs but never alters the (already-applied) update
 // result. Called from update_isp_settings after a successful HAL write.
-void CameraDaemon::persist_isp_config() {
+// Returns true when the mirror file now matches cached_isp_state_. A false
+// return never fails the in-memory/RPC result (values are already applied),
+// but the caller records it (isp_persist_dirty_) so later no-op updates
+// retry instead of leaving the mirror stale until the next real change.
+bool CameraDaemon::persist_isp_config() {
     aipc::camera::ISPUpdateRequest req;
     build_isp_request_from_cache(&req);
 
@@ -3500,7 +4223,7 @@ void CameraDaemon::persist_isp_config() {
     if (!st.ok()) {
         HAL_LOG_ERROR("CameraDaemon: persist isp: serialize failed: %s",
                       std::string(st.message()).c_str());
-        return;
+        return false;
     }
 
     const std::string tmp = std::string(kIspConfigPath) + ".tmp";
@@ -3508,14 +4231,14 @@ void CameraDaemon::persist_isp_config() {
         std::ofstream out(tmp, std::ios::out | std::ios::trunc);
         if (!out.is_open()) {
             HAL_LOG_ERROR("CameraDaemon: persist isp: open(%s) failed", tmp.c_str());
-            return;
+            return false;
         }
         out << json;
         out.flush();
         if (!out.good()) {
             HAL_LOG_ERROR("CameraDaemon: persist isp: write(%s) failed", tmp.c_str());
             ::unlink(tmp.c_str());
-            return;
+            return false;
         }
     }  // ofstream flushed + closed here
 
@@ -3523,8 +4246,9 @@ void CameraDaemon::persist_isp_config() {
         HAL_LOG_ERROR("CameraDaemon: persist isp: rename(%s -> %s) failed",
                       tmp.c_str(), kIspConfigPath);
         ::unlink(tmp.c_str());
-        return;
+        return false;
     }
+    return true;
 }
 
 // Read the ISP snapshot at startup. Returns false on missing file (first boot /
@@ -4114,6 +4838,21 @@ void CameraDaemon::start_grpc_server() {
                              ? SelectedMode::Infrared : SelectedMode::Day;
     }
 
+    // Auto iris (AF0832 only): the toggle and tuning overrides outlive
+    // restarts via the mirror file; default-off on fresh units. The loop
+    // itself waits for the lens bootstrap before touching the aperture.
+    auto_iris_load_config();
+    {
+        std::lock_guard<std::mutex> lk(auto_iris_mu_);
+        HAL_LOG_INFO("CameraDaemon: auto-iris %s (sunny<%uus target=%u, reopen>%uus x%u)",
+                     auto_iris_.enabled ? "enabled" : "disabled",
+                     auto_iris_cfg_.sunny_exposure_us, auto_iris_cfg_.sunny_target,
+                     auto_iris_cfg_.dark_exposure_us, auto_iris_cfg_.dark_confirm);
+    }
+    if (auto_iris_.enabled) {
+        start_auto_iris();
+    }
+
     // Lens position archive: loaded before the autofocus wiring so both the
     // AF0832 startup seed and the FG2009 restore thread (below) consume it.
     ArchivedLensPosition lens_archive;
@@ -4389,6 +5128,14 @@ void CameraDaemon::stop_grpc_server() {
     if (autofocus_controller_) {
         autofocus_controller_->stop();
         autofocus_controller_.reset();
+    }
+    // End the RS-485 RX streams first. Server::Shutdown() does not cancel
+    // in-flight RPCs: these handlers exit only when their client goes away
+    // or the hub is shut down, and device-control keeps its stream open for
+    // as long as any SDK client subscribes. Without this a daemon stop with
+    // an active subscriber hangs here until systemd kills the process.
+    if (camera_control_service_) {
+        camera_control_service_->StopRs485Streams();
     }
     if (grpc_server_) {
         grpc_server_->Shutdown();
@@ -4824,7 +5571,10 @@ bool CameraDaemon::init_encoders() {
             auto* cc = static_cast<HalCodecContext*>(clist[i]);
             std::string media_name(cc->codec_name);
             if (media_name.empty()) { i++; continue; }
+            {
+                std::lock_guard<std::mutex> enc_lk(enc_name_mu_);
             encoder_name_map_[media_name] = config_.encoders[enc_idx].stream_name;
+            }
 
             // Override YAML encoder params with pipeline actual values
             auto& ec = config_.encoders[enc_idx];
@@ -4978,10 +5728,148 @@ bool CameraDaemon::init_encoders() {
     return true;
 }
 
-void CameraDaemon::resync_encoders_from_media_pipeline() {
-    if (!encoder_mgr_ || !hal_loader_) return;
+bool CameraDaemon::resync_video_source_from_media_pipeline(const char* reason) {
+    auto* media_ops = hal_loader_ ? hal_loader_->media() : nullptr;
+    const char* why = reason ? reason : "pipeline rebuild";
+    if (!media_ops || !media_ctx_ || !media_ops->get_video_list || !video_source_) {
+        HAL_LOG_WARNING("CameraDaemon: VideoSource rebind after %s unavailable", why);
+        return false;
+    }
+
+    void* video_list = nullptr;
+    uint32_t video_count = 0;
+    const int ret = media_ops->get_video_list(media_ctx_, &video_list, &video_count);
+    if (ret < 0 || !video_list || video_count == 0) {
+        HAL_LOG_WARNING("CameraDaemon: VideoSource rebind after %s: get_video_list "
+                        "failed (ret=%d list=%p count=%u)",
+                        why, ret, video_list, video_count);
+        return false;
+    }
+
+    if (!video_source_->init_from_context(static_cast<void**>(video_list), video_count)) {
+        HAL_LOG_WARNING("CameraDaemon: VideoSource rebind after %s: "
+                        "init_from_context failed", why);
+        return false;
+    }
+
+    // init_from_context clears callbacks and running flags. Restore the same
+    // pre-encode routing used at startup before subscribing to the new contexts.
+    bind_video_source_callbacks();
+    for (auto& slot : video_source_->streams()) {
+        if (!video_source_->start_stream(slot.name)) {
+            HAL_LOG_WARNING("CameraDaemon: VideoSource rebind after %s: failed to "
+                            "start stream '%s'", why, slot.name.c_str());
+            return false;
+        }
+    }
+
+    HAL_LOG_INFO("CameraDaemon: VideoSource rebound after %s: primary=%p streams=%u",
+                 why, video_source_->video_ctx(), video_count);
+    return true;
+}
+
+void CameraDaemon::reconcile_stream_dims_from_media_pipeline(const char* reason) {
+    /* After a transform full-reinit, the HAL rebuilt every video/codec context
+     * with (potentially swapped) dims. The daemon's config_.streams /
+     * config_.encoders still hold the PRE-rebuild geometry — stale state that
+     * feeds the web UI, YAML persistence, and any subsequent reconfigure
+     * (garbage-in-garbage-out). This walks the HAL contexts and updates dims
+     * in place. Stream identity (names, mapping) never changes in a transform
+     * rebuild, so no naming/inheritance logic is needed here — unlike
+     * ReconfigurePipeline, which does full discovery because streams may be
+     * added/removed.
+     *
+     * CONCURRENCY: must be called with op_mu_ NOT held (this function takes it
+     * exclusive below). The raw HAL context pointers from get_video_list /
+     * get_codec_list are valid only while no concurrent rebuild frees them —
+     * op_mu_ exclusive serializes against every RPC path that could
+     * reconfigure/destroy the pipeline. The caller (set_transform_config's
+     * full-reinit tail) releases op_mu_ before this point, so we acquire it
+     * here. */
+    auto* media_ops = hal_loader_ ? hal_loader_->media() : nullptr;
+    if (!media_ops || !media_ctx_) return;
+
+    std::unique_lock<std::shared_mutex> op_lock(op_mu_);
+    /* Update config_.streams from video contexts */
+    if (video_source_ && media_ops->get_video_list) {
+        void* video_list = nullptr;
+        uint32_t video_count = 0;
+        if (media_ops->get_video_list(media_ctx_, &video_list, &video_count) == 0 &&
+            video_list && video_count > 0) {
+            void** vlist = static_cast<void**>(video_list);
+            for (uint32_t i = 0; i < video_count; i++) {
+                auto* vc = static_cast<HalVideoContext*>(vlist[i]);
+                if (!vc) continue;
+                for (auto& sc : config_.streams) {
+                    if (sc.name == vc->video_name) {
+                        if (sc.width != vc->config.width || sc.height != vc->config.height ||
+                            sc.fps != vc->config.framerate) {
+                            HAL_LOG_INFO("CameraDaemon: %s: stream '%s' dims updated "
+                                         "%ux%u@%u -> %ux%u@%u",
+                                         reason ? reason : "reconcile",
+                                         sc.name.c_str(), sc.width, sc.height, sc.fps,
+                                         vc->config.width, vc->config.height, vc->config.framerate);
+                            sc.width = vc->config.width;
+                            sc.height = vc->config.height;
+                            sc.fps = vc->config.framerate;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /* Update config_.encoders from codec contexts */
+    if (media_ops->get_codec_list) {
+        void* codec_list = nullptr;
+        uint32_t codec_count = 0;
+        if (media_ops->get_codec_list(media_ctx_, &codec_list, &codec_count) == 0 &&
+            codec_list && codec_count > 0) {
+            /* Build media_name -> codec context lookup */
+            std::unordered_map<std::string, HalCodecContext*> codec_by_media;
+            void** clist = static_cast<void**>(codec_list);
+            for (uint32_t i = 0; i < codec_count; i++) {
+                auto* cc = static_cast<HalCodecContext*>(clist[i]);
+                if (cc) codec_by_media[cc->codec_name] = cc;
+            }
+
+            /* config_name -> media_name from encoder_name_map_ */
+            std::unordered_map<std::string, std::string> config_to_media;
+            {
+                std::lock_guard<std::mutex> map_lock(enc_name_mu_);
+                for (const auto& [media_name, config_name] : encoder_name_map_) {
+                    config_to_media[config_name] = media_name;
+                }
+            }
+
+            for (auto& ec : config_.encoders) {
+                auto mit = config_to_media.find(ec.stream_name);
+                if (mit == config_to_media.end()) continue;
+                auto cit = codec_by_media.find(mit->second);
+                if (cit == codec_by_media.end()) continue;
+                HalCodecContext* cc = cit->second;
+
+                if (ec.width != cc->config.width || ec.height != cc->config.height ||
+                    ec.fps != cc->config.framerate) {
+                    HAL_LOG_INFO("CameraDaemon: %s: encoder '%s' dims updated "
+                                 "%ux%u@%u -> %ux%u@%u",
+                                 reason ? reason : "reconcile",
+                                 ec.stream_name.c_str(), ec.width, ec.height, ec.fps,
+                                 cc->config.width, cc->config.height, cc->config.framerate);
+                    ec.width = cc->config.width;
+                    ec.height = cc->config.height;
+                    ec.fps = cc->config.framerate;
+                }
+            }
+        }
+    }
+}
+
+bool CameraDaemon::resync_encoders_from_media_pipeline() {
+    if (!encoder_mgr_ || !hal_loader_) return false;
     auto* media_ops = hal_loader_->media();
-    if (!media_ops || !media_ctx_ || !media_ops->get_codec_list) return;
+    if (!media_ops || !media_ctx_ || !media_ops->get_codec_list) return false;
 
     // Pipeline reconfiguration may destroy and replace HalCodecContext objects
     // before this function runs. FROM_MEDIA contexts are borrowed from HAL, so
@@ -4992,21 +5880,57 @@ void CameraDaemon::resync_encoders_from_media_pipeline() {
     uint32_t codec_count = 0;
     if (media_ops->get_codec_list(media_ctx_, &codec_list, &codec_count) < 0 || !codec_list || codec_count == 0) {
         HAL_LOG_WARNING("CameraDaemon: resync_encoders_from_media_pipeline: get_codec_list failed");
-        return;
+        return false;
     }
 
     void** clist = static_cast<void**>(codec_list);
+    uint32_t registered = 0;
+    bool complete = true;
     for (uint32_t i = 0; i < codec_count; i++) {
         auto* cc = static_cast<HalCodecContext*>(clist[i]);
-        if (!cc) continue;
+        if (!cc) {
+            complete = false;
+            continue;
+        }
         std::string name(cc->codec_name);
-        if (name.empty()) continue;
+        if (name.empty()) {
+            complete = false;
+            continue;
+        }
         if (!encoder_mgr_->create_from_context(name, clist[i])) {
             HAL_LOG_ERROR("CameraDaemon: resync create_from_context failed for %s", name.c_str());
+            complete = false;
+        } else {
+            ++registered;
         }
     }
-    HAL_LOG_INFO("CameraDaemon: resync_encoders_from_media_pipeline: re-registered %u encoder(s)",
-                 codec_count);
+    HAL_LOG_INFO("CameraDaemon: resync_encoders_from_media_pipeline: re-registered %u/%u encoder(s)",
+                 registered, codec_count);
+    return complete && registered == codec_count;
+}
+
+bool CameraDaemon::recover_encoder_registrations_after_teardown_abort(
+    const char* reason) {
+    const char* why = reason ? reason : "runtime teardown abort";
+    if (!encoder_mgr_) return false;
+
+    HAL_LOG_WARNING("CameraDaemon: %s left EncoderManager partially torn down; "
+                    "retrying teardown before restoring live HAL contexts", why);
+    if (!encoder_mgr_->destroy_all_with_retries(
+            kRuntimeTeardownRecoveryAttempts,
+            kRuntimeTeardownRecoveryBackoffMs)) {
+        HAL_LOG_ERROR("CameraDaemon: %s recovery could not reclaim encoder "
+                      "tombstones after %d attempts", why,
+                      kRuntimeTeardownRecoveryAttempts);
+        return false;
+    }
+    if (!resync_encoders_from_media_pipeline()) {
+        HAL_LOG_ERROR("CameraDaemon: %s recovery could not re-register every "
+                      "live media encoder", why);
+        return false;
+    }
+    HAL_LOG_INFO("CameraDaemon: %s recovery restored all encoder registrations", why);
+    return true;
 }
 
 void CameraDaemon::configure_osd() {
@@ -5096,12 +6020,24 @@ bool CameraDaemon::init_encoded_publisher() {
     if (encoder_mgr_) {
         encoded_pub_->set_keyframe_request_cb(
             [this](const std::string& stream_name) {
+                // Snapshot under enc_name_mu_: stream add/remove/reconfigure can
+                // rehash the map concurrently (this callback runs without op_mu_).
+                std::unordered_map<std::string, std::string> enc_names;
+                {
+                    std::lock_guard<std::mutex> lk(enc_name_mu_);
+                    enc_names = encoder_name_map_;
+                }
                 std::string enc_name = stream_name;
-                for (auto& [mn, cn] : encoder_name_map_) {
+                for (auto& [mn, cn] : enc_names) {
                     if (cn == stream_name) { enc_name = mn; break; }
                 }
                 //HAL_LOG_DEBUG("CameraDaemon: Plugin requested keyframe for %s", stream_name.c_str());
-                encoder_mgr_->force_keyframe(enc_name);
+                // Skip stalled encoders (no recent encoded packet): force_idr
+                // blocks inside medialib on a pipeline that is not consuming.
+                if (encoder_mgr_->ms_since_last_packet(enc_name) <
+                    kStalledEncoderSkipMs) {
+                    encoder_mgr_->force_keyframe(enc_name);
+                }
             });
     }
 
@@ -5150,8 +6086,15 @@ bool CameraDaemon::init_rtsp() {
     rtsp_server_->set_keyframe_request_cb(
         [this](const std::string& stream_name) {
             if (encoder_mgr_) {
+                // Snapshot under enc_name_mu_: stream add/remove/reconfigure can
+                // rehash the map concurrently (this callback runs without op_mu_).
+                std::unordered_map<std::string, std::string> enc_names;
+                {
+                    std::lock_guard<std::mutex> lk(enc_name_mu_);
+                    enc_names = encoder_name_map_;
+                }
                 std::string enc_name = stream_name;
-                for (auto& [mn, cn] : encoder_name_map_) {
+                for (auto& [mn, cn] : enc_names) {
                     if (cn == stream_name) { enc_name = mn; break; }
                 }
                 HAL_LOG_INFO("RTSP: Requesting keyframe for %s", stream_name.c_str());
@@ -5725,7 +6668,7 @@ bool CameraDaemon::set_imaging_mode(ImagingMode mode, std::string* message) {
         const std::string day_profile =
             day_profile_before_infrared_.empty() ||
                     day_profile_before_infrared_ == config_.infrared.infrared_profile
-                ? "Daylight_Basic"
+                ? config_.media_daylight_profile
                 : day_profile_before_infrared_;
         if (ok) ok = switch_profile_internal(day_profile, false, &error);
         if (ok) ok = wait_stable();
@@ -5889,6 +6832,375 @@ void CameraDaemon::light_monitor_loop() {
                 std::chrono::milliseconds(std::min(20, interval_ms - waited)));
         }
     }
+}
+
+// ── Auto iris (AF0832 physical aperture) ─────────────────────────────────
+
+void CameraDaemon::auto_iris_load_config() {
+    std::ifstream in(kAutoIrisConfigPath);
+    std::ostringstream ss;
+    if (in.is_open()) {
+        ss << in.rdbuf();
+    }
+    const std::string text = ss.str();
+    auto find_bool = [&text](const char* key, bool def) {
+        const std::string pat = std::string("\"") + key + "\"";
+        const auto p = text.find(pat);
+        if (p == std::string::npos) return def;
+        const auto v = text.find(':', p + pat.size());
+        if (v == std::string::npos) return def;
+        const auto s = text.find_first_not_of(" \t\r\n", v + 1);
+        if (s == std::string::npos) return def;
+        if (text.compare(s, 4, "true") == 0) return true;
+        if (text.compare(s, 5, "false") == 0) return false;
+        return def;
+    };
+    auto find_u32 = [&text](const char* key, uint32_t def) {
+        const std::string pat = std::string("\"") + key + "\"";
+        const auto p = text.find(pat);
+        if (p == std::string::npos) return def;
+        const auto v = text.find(':', p + pat.size());
+        if (v == std::string::npos) return def;
+        const auto s = text.find_first_not_of(" \t\r\n", v + 1);
+        if (s == std::string::npos || text[s] < '0' || text[s] > '9') return def;
+        return static_cast<uint32_t>(strtoul(text.c_str() + s, nullptr, 10));
+    };
+
+    std::lock_guard<std::mutex> lk(auto_iris_mu_);
+    auto_iris_.enabled = find_bool("enabled", false);
+    auto_iris_cfg_.sunny_exposure_us =
+        std::max(1u, find_u32("sunny_exposure_us", auto_iris_cfg_.sunny_exposure_us));
+    auto_iris_cfg_.dark_exposure_us = std::max(
+        auto_iris_cfg_.sunny_exposure_us + 1u,
+        find_u32("dark_exposure_us", auto_iris_cfg_.dark_exposure_us));
+    auto_iris_cfg_.sunny_confirm =
+        std::max(1u, find_u32("sunny_confirm", auto_iris_cfg_.sunny_confirm));
+    auto_iris_cfg_.dark_confirm =
+        std::max(1u, find_u32("dark_confirm", auto_iris_cfg_.dark_confirm));
+    auto_iris_cfg_.sunny_target = static_cast<uint16_t>(
+        std::min(1023u, find_u32("sunny_target", auto_iris_cfg_.sunny_target)));
+    auto_iris_cfg_.sample_interval_ms =
+        std::max(100u, find_u32("sample_interval_ms", auto_iris_cfg_.sample_interval_ms));
+}
+
+void CameraDaemon::auto_iris_persist_locked() {
+    const std::string json =
+        "{\n"
+        "  \"enabled\": " + std::string(auto_iris_.enabled ? "true" : "false") + ",\n"
+        "  \"sunny_exposure_us\": " + std::to_string(auto_iris_cfg_.sunny_exposure_us) + ",\n"
+        "  \"dark_exposure_us\": " + std::to_string(auto_iris_cfg_.dark_exposure_us) + ",\n"
+        "  \"sunny_confirm\": " + std::to_string(auto_iris_cfg_.sunny_confirm) + ",\n"
+        "  \"dark_confirm\": " + std::to_string(auto_iris_cfg_.dark_confirm) + ",\n"
+        "  \"sunny_target\": " + std::to_string(auto_iris_cfg_.sunny_target) + ",\n"
+        "  \"sample_interval_ms\": " + std::to_string(auto_iris_cfg_.sample_interval_ms) + "\n"
+        "}\n";
+    const std::string tmp = std::string(kAutoIrisConfigPath) + ".tmp";
+    {
+        std::ofstream out(tmp, std::ios::out | std::ios::trunc);
+        if (!out.is_open()) {
+            HAL_LOG_WARNING("CameraDaemon: auto-iris persist: open(%s) failed", tmp.c_str());
+            return;
+        }
+        out << json;
+        out.flush();
+        if (!out.good()) {
+            ::unlink(tmp.c_str());
+            HAL_LOG_WARNING("CameraDaemon: auto-iris persist: write failed");
+            return;
+        }
+    }
+    if (std::rename(tmp.c_str(), kAutoIrisConfigPath) != 0) {
+        ::unlink(tmp.c_str());
+        HAL_LOG_WARNING("CameraDaemon: auto-iris persist: rename failed");
+    }
+}
+
+bool CameraDaemon::auto_iris_apply_target_locked(uint16_t target, const char* why) {
+    if (!lens_controller_) return false;
+    const int ret = lens_controller_->iris_write_target(target);
+    if (ret != 0) {
+        auto_iris_.reason = std::string("iris write failed: ") + std::to_string(ret);
+        HAL_LOG_WARNING("CameraDaemon: auto-iris: write target %u failed (%d)", target, ret);
+        return false;
+    }
+    auto_iris_.iris_target = target;
+    uint16_t adc = 0;
+    if (lens_controller_->iris_read_adc(&adc) == 0) {
+        auto_iris_.iris_adc = adc;
+    }
+    HAL_LOG_INFO("CameraDaemon: auto-iris: target -> %u (%s), adc=%u",
+                 target, why, auto_iris_.iris_adc);
+    return true;
+}
+
+void CameraDaemon::start_auto_iris() {
+    // Shutdown latch: a media-rebuild guard can drain inside stop_grpc_server()
+    // after shutdown() already stopped the monitor — never resurrect it then.
+    if (auto_iris_shutdown_.load(std::memory_order_acquire)) {
+        HAL_LOG_WARNING("CameraDaemon: auto-iris start refused during shutdown");
+        return;
+    }
+    // Same lifecycle lock as stop: two concurrent enables must not both pass
+    // the joinable check and assign to the same std::thread.
+    std::lock_guard<std::mutex> lifecycle(auto_iris_lifecycle_mu_);
+    // In-place restart: the locked variant — stop_auto_iris() re-locks the
+    // lifecycle mutex and would self-deadlock here (non-recursive mutex).
+    stop_auto_iris_locked(/*reopen=*/false);
+    if (config_.lens_model != "af0832") {
+        HAL_LOG_INFO("CameraDaemon: auto-iris not available (lens=%s)", config_.lens_model.c_str());
+        return;
+    }
+    auto_iris_stop_.store(false, std::memory_order_release);
+    auto_iris_thread_ = std::thread([this] { auto_iris_loop(); });
+    HAL_LOG_INFO("CameraDaemon: auto-iris monitor started");
+}
+
+void CameraDaemon::stop_auto_iris(bool reopen) {
+    std::lock_guard<std::mutex> lifecycle(auto_iris_lifecycle_mu_);
+    stop_auto_iris_locked(reopen);
+}
+
+void CameraDaemon::stop_auto_iris_locked(bool reopen) {
+    // Lifecycle lock: start/stop manipulate auto_iris_thread_; two concurrent
+    // toggles must not race the join/assign (std::thread double-assign can
+    // invoke std::terminate). Held across join + the reopen write so the
+    // state lock ordering stays auto_iris_lifecycle_mu_ -> auto_iris_mu_.
+    // Caller must hold auto_iris_lifecycle_mu_.
+    auto_iris_stop_.store(true, std::memory_order_release);
+    if (auto_iris_thread_.joinable()) {
+        auto_iris_thread_.join();
+    }
+    if (reopen && config_.lens_model == "af0832") {
+        // "Off" restores the factory behavior: maximum aperture (target 0).
+        // The reopen write is unconditional: a nonzero target set through the
+        // manual iris API (or the boot replay) is invisible to this
+        // controller's cache — fail-open must not depend on the controller
+        // having been the one that closed the iris. A failed write keeps the
+        // last reason and reports failure so the caller knows the aperture
+        // may still be closed.
+        std::lock_guard<std::mutex> lk(auto_iris_mu_);
+        auto_iris_.closed = false;
+        if (!auto_iris_apply_target_locked(0, "auto-iris disabled")) {
+            auto_iris_.state = "error";
+            // reason already carries the iris write failure detail
+            return;
+        }
+        auto_iris_.state = "inactive";
+        auto_iris_.reason = "disabled";
+    }
+}
+
+void CameraDaemon::pause_auto_iris_for_media_rebuild() {
+    // The media rebuild frees the FROM_MEDIA context this monitor samples
+    // exposure through; pause the thread across the rebuild, same protocol
+    // as the autofocus stop/rebind around those paths. reopen=false keeps
+    // the aperture parked; the resumed loop re-evaluates from live AE.
+    stop_auto_iris(/*reopen=*/false);
+}
+
+void CameraDaemon::resume_auto_iris_after_media_rebuild() {
+    if (auto_iris_shutdown_.load(std::memory_order_acquire)) return;
+    bool enabled = false;
+    {
+        std::lock_guard<std::mutex> lk(auto_iris_mu_);
+        enabled = auto_iris_.enabled;
+    }
+    // auto_iris_mu_ must be released before start_auto_iris(): the lifecycle
+    // -> state lock ordering only allows auto_iris_mu_ under the lifecycle
+    // lock, never the other way around.
+    if (enabled) start_auto_iris();
+}
+
+CameraDaemon::AutoIrisMediaPause::AutoIrisMediaPause(CameraDaemon* daemon)
+    : daemon_(daemon) {
+    if (daemon_) daemon_->pause_auto_iris_for_media_rebuild();
+}
+
+CameraDaemon::AutoIrisMediaPause::~AutoIrisMediaPause() {
+    if (daemon_) daemon_->resume_auto_iris_after_media_rebuild();
+}
+
+void CameraDaemon::auto_iris_loop() {
+    while (!auto_iris_stop_.load(std::memory_order_acquire)) {
+        AutoIrisConfig cfg;
+        {
+            std::lock_guard<std::mutex> lk(auto_iris_mu_);
+            cfg = auto_iris_cfg_;
+        }
+
+        // One policy pass; every early exit is a plain return.
+        auto evaluate = [this, &cfg]() {
+            // The boot lens probe disturbs the iris (target ±400): wait for
+            // the AF0832 bootstrap before touching the aperture. Also covers
+            // a lens swap landing on a model with no iris.
+            if (config_.lens_model != "af0832" || !lens_controller_ ||
+                !lens_controller_->initialized() ||
+                !lens_controller_->af0832_bootstrapped()) {
+                std::lock_guard<std::mutex> lk(auto_iris_mu_);
+                auto_iris_.state = "paused_lens_not_ready";
+                auto_iris_.reason = "lens bootstrap pending";
+                auto_iris_.below_count = auto_iris_.above_count = 0;
+                return;
+            }
+
+            // Infrared mode: a closed iris would starve the IR illumination —
+            // reopen once and stand by until back on the daylight profile.
+            // Latch only on success and reset the regime so the controller
+            // can re-close when back on daylight (a stale closed=true would
+            // block the sunny branch on return; a failed write must retry).
+            if (illumination_controller_ &&
+                illumination_controller_->status().mode == ImagingMode::Infrared) {
+                std::lock_guard<std::mutex> lk(auto_iris_mu_);
+                auto_iris_.state = "paused_infrared";
+                auto_iris_.reason = "infrared mode";
+                auto_iris_.below_count = auto_iris_.above_count = 0;
+                // Unconditional fail-open on pause entry: the manual iris API
+                // (or the boot replay) can hold the aperture closed while this
+                // controller's cache still reads zero — the reopen must not
+                // depend on the controller having been the one that closed it.
+                // The latch keeps it one write per pause episode; a failed
+                // write leaves it clear so the next cycle retries.
+                if (!auto_iris_.paused_latched) {
+                    if (auto_iris_apply_target_locked(0, "infrared pause")) {
+                        auto_iris_.closed = false;
+                        auto_iris_.paused_latched = true;
+                    }
+                }
+                return;
+            }
+
+            // Live AE sample (hardware values, not the UI intent cache).
+            auto* isp_ops = hal_loader_ ? hal_loader_->isp() : nullptr;
+            void* ctx = video_source_ ? video_source_->video_ctx() : nullptr;
+            HalIspExposureConfig ec{};
+            if (!isp_ops || !ctx || !isp_ops->get_current_exposure_config ||
+                isp_ops->get_current_exposure_config(ctx, &ec) != 0) {
+                std::lock_guard<std::mutex> lk(auto_iris_mu_);
+                auto_iris_.state = "paused_lens_not_ready";
+                auto_iris_.reason = "AE read failed";
+                return;
+            }
+
+            std::lock_guard<std::mutex> lk(auto_iris_mu_);
+            auto_iris_.exposure_time_us = static_cast<uint32_t>(ec.exposure_time_us);
+            auto_iris_.gain = static_cast<uint32_t>(ec.gain);
+
+            if (!ec.auto_exposure) {
+                // Manual exposure: the AE statistic is the operator's intent,
+                // not a light-level signal. Same unconditional fail-open /
+                // latch-once contract as the infrared pause above (the cache
+                // may not know the manual API closed the aperture).
+                auto_iris_.state = "paused_manual_exposure";
+                auto_iris_.reason = "manual exposure";
+                auto_iris_.below_count = auto_iris_.above_count = 0;
+                if (!auto_iris_.paused_latched) {
+                    if (auto_iris_apply_target_locked(0, "manual-exposure pause")) {
+                        auto_iris_.closed = false;
+                        auto_iris_.paused_latched = true;
+                    }
+                }
+                return;
+            }
+
+            // Auto exposure: a fresh cycle clears any pause latch so the next
+            // infrared/manual pause episode re-arms its one-shot reopen. The
+            // clear lives AFTER the manual branch — that path must keep its
+            // latch across cycles or it would rewrite target 0 every pass.
+            auto_iris_.paused_latched = false;
+
+            // AF scan: aperture motion mid-scan corrupts the focus metric.
+            // Soft skip — keep the current aperture, resume when AF is idle.
+            if (lens_controller_->autofocus_operation_active()) {
+                auto_iris_.state = auto_iris_.closed ? "sunny_closed" : "max_aperture";
+                auto_iris_.reason = "autofocus active";
+                return;
+            }
+
+            // Hysteresis policy. Asymmetric confirm prevents flapping: the
+            // iris itself moves the exposure, so the reopen threshold must
+            // sit far above the close threshold.
+            if (auto_iris_.exposure_time_us < cfg.sunny_exposure_us) {
+                auto_iris_.below_count++;
+                auto_iris_.above_count = 0;
+            } else if (auto_iris_.exposure_time_us > cfg.dark_exposure_us) {
+                auto_iris_.above_count++;
+                auto_iris_.below_count = 0;
+            } else {
+                auto_iris_.below_count = auto_iris_.above_count = 0;
+            }
+
+            if (!auto_iris_.closed && auto_iris_.below_count >= cfg.sunny_confirm) {
+                if (auto_iris_apply_target_locked(cfg.sunny_target, "sunny")) {
+                    auto_iris_.closed = true;
+                    auto_iris_.state = "sunny_closed";
+                    auto_iris_.reason.clear();
+                }
+            } else if (auto_iris_.closed && auto_iris_.above_count >= cfg.dark_confirm) {
+                if (auto_iris_apply_target_locked(0, "light dropped")) {
+                    auto_iris_.closed = false;
+                    auto_iris_.state = "max_aperture";
+                    auto_iris_.reason.clear();
+                }
+            } else {
+                auto_iris_.state = auto_iris_.closed ? "sunny_closed" : "max_aperture";
+                if (auto_iris_.reason == "autofocus active") auto_iris_.reason.clear();
+            }
+        };
+        evaluate();
+
+        for (uint32_t waited = 0;
+             waited < cfg.sample_interval_ms && !auto_iris_stop_.load(std::memory_order_acquire);
+             waited += 20) {
+            std::this_thread::sleep_for(
+                std::chrono::milliseconds(std::min(20u, cfg.sample_interval_ms - waited)));
+        }
+    }
+}
+
+bool CameraDaemon::get_auto_iris_status(AutoIrisPublicState* out) {
+    if (!out) return false;
+    std::lock_guard<std::mutex> lk(auto_iris_mu_);
+    out->enabled = auto_iris_.enabled;
+    out->state = auto_iris_.state;
+    out->reason = auto_iris_.reason;
+    out->exposure_time_us = auto_iris_.exposure_time_us;
+    out->gain = auto_iris_.gain;
+    out->iris_target = auto_iris_.iris_target;
+    // Fresh ADC readback for the UI (best-effort).
+    if (config_.lens_model == "af0832" && lens_controller_) {
+        uint16_t adc = 0;
+        if (lens_controller_->iris_read_adc(&adc) == 0) {
+            out->iris_adc = adc;
+            auto_iris_.iris_adc = adc;
+        }
+    }
+    return true;
+}
+
+bool CameraDaemon::set_auto_iris_enabled(bool enabled, std::string* error) {
+    if (enabled && config_.lens_model != "af0832") {
+        if (error) *error = "lens has no iris";
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lk(auto_iris_mu_);
+        auto_iris_.enabled = enabled;
+        auto_iris_persist_locked();
+    }
+    if (enabled) {
+        start_auto_iris();
+    } else {
+        stop_auto_iris(/*reopen=*/true);
+        // Propagate a failed reopen so the caller knows the aperture may
+        // still be physically closed (the controller already set state=error
+        // and reason=iris write failure detail in stop_auto_iris).
+        std::lock_guard<std::mutex> lk(auto_iris_mu_);
+        if (auto_iris_.state == "error") {
+            if (error) *error = auto_iris_.reason;
+            return false;
+        }
+    }
+    return true;
 }
 
 bool CameraDaemon::set_selected_mode(const std::string& mode, std::string* message) {
@@ -6178,7 +7490,9 @@ bool CameraDaemon::get_device_hardware_status(aipc::camera::DeviceHardwareStatus
         auto* led_ops = hal_loader_->led();
         uint8_t duty = 0;
         if (led_ops->led_get_duty) {
-            if (led_ops->led_get_duty(ctx, 0, &duty) == HAL_OK) {
+            // white2 (dedicated white channel) — the same MCU LED the
+            // SetWhiteLight write path drives; 0 is the near-IR fill light.
+            if (led_ops->led_get_duty(ctx, 2, &duty) == HAL_OK) {
                 status.set_white_light_duty(duty);
             }
             if (led_ops->led_get_duty(ctx, 1, &duty) == HAL_OK) {
@@ -6448,11 +7762,25 @@ void CameraDaemon::add_stream(const aipc::camera::AddStreamRequest& request,
             }
             // Stream exists but is disabled — re-enable it
             HAL_LOG_INFO("CameraDaemon: Re-enabling disabled stream '%s'", stream_id.c_str());
+
+            // Gate+drain BEFORE flipping config or touching state: a wedged
+            // force_idr must abort the re-enable with nothing changed.
+            RebuildGateGuard rebuild_gate(encoder_mgr_.get());
+            if (!rebuild_gate.ok()) {
+                response.set_success(false);
+                response.set_message("keyframe request wedged in the encoder; re-enable aborted, retry after recovery");
+                return;
+            }
+            // The re-enable reinits the pipeline below (encoder override
+            // rebuild) and reallocates the video context — pause the
+            // auto-iris monitor across it, RAII to the branch's returns.
+            AutoIrisMediaPause auto_iris_media_pause(this);
             ec.enabled = true;
 
             // Build encoder override that includes this stream and reinit pipeline
             auto* mops = hal_loader_ ? hal_loader_->media() : nullptr;
             if (!mops || !media_ctx_) {
+                ec.enabled = false;
                 response.set_success(false);
                 response.set_message("Media pipeline not available");
                 return;
@@ -6461,7 +7789,34 @@ void CameraDaemon::add_stream(const aipc::camera::AddStreamRequest& request,
             lock.unlock();
 
             // Destroy existing encoder state before pipeline reinit
-            encoder_mgr_->destroy_all();
+            if (!encoder_mgr_->destroy_all()) {
+                // destroy_all() is not atomic: entries torn down before a
+                // timeout stay removed.  Restore a complete registration set
+                // against the still-live pipeline before returning.
+                lock.lock();
+                ec.enabled = false;
+                lock.unlock();
+                if (!recover_encoder_registrations_after_teardown_abort(
+                        "stream re-enable teardown abort")) {
+                    force_supervisor_restart_after_encoder_recovery_failure(
+                        "stream re-enable teardown abort");
+                }
+                rebuild_gate.release();
+                std::vector<std::string> encoder_ids;
+                {
+                    std::shared_lock<std::shared_mutex> map_lock(op_mu_);
+                    for (const auto& [media_id, config_name] : encoder_name_map_) {
+                        (void)config_name;
+                        encoder_ids.push_back(media_id);
+                    }
+                }
+                for (const auto& media_id : encoder_ids) {
+                    encoder_mgr_->force_keyframe(media_id);
+                }
+                response.set_success(false);
+                response.set_message("encoder teardown timed out; live streams were restored, retry the operation");
+                return;
+            }
 
             // Build full encoder override JSON including the re-enabled stream
             // encoder_name_map_: media_sink_name → config_stream_name (e.g. "sink0" → "main")
@@ -6499,7 +7854,10 @@ void CameraDaemon::add_stream(const aipc::camera::AddStreamRequest& request,
                     << "\"width\":" << ec.width << ","
                     << "\"height\":" << ec.height << ","
                     << "\"framerate\":" << ec.fps << "}";
+                {
+                    std::lock_guard<std::mutex> enc_lk(enc_name_mu_);
                 encoder_name_map_[sink_name] = stream_id;
+                }
             }
             oss << "]";
 
@@ -6593,7 +7951,10 @@ void CameraDaemon::add_stream(const aipc::camera::AddStreamRequest& request,
                 auto* cc = static_cast<HalCodecContext*>(static_cast<void**>(codec_list)[i]);
                 std::string media_name(cc->codec_name);
                 if (!media_name.empty()) {
+                    {
+                        std::lock_guard<std::mutex> enc_lk(enc_name_mu_);
                     encoder_name_map_[media_name] = config_.encoders[enc_idx].stream_name;
+                    }
                     auto& e = config_.encoders[enc_idx];
                     e.width = cc->config.width;
                     e.height = cc->config.height;
@@ -6614,37 +7975,21 @@ void CameraDaemon::add_stream(const aipc::camera::AddStreamRequest& request,
             // remove (the state-drift case) has no publisher entry / UDS socket
             // left, and without it WS streaming stays dead despite success.
             // add_stream() on an existing name recycles its socket+clients, so
-            // only register entries the publisher is missing. Unlike
-            // reconfigure_pipeline, this path never stopped the publisher, so
-            // its accept/dispatch threads are live here: mutating streams_
-            // while they iterate it is a data race. Quiesce by stopping the
-            // publisher when (and only when) there is something to register —
-            // stop() joins the threads, add_stream defers socket creation
-            // while stopped, start() re-creates all sockets. op_mu_ is NOT
-            // held here, so the stop/join cannot take part in the
-            // op_mu_→priv->mutex cycle documented at the reconfigure site.
+            // only register entries the publisher is missing. EncodedPublisher
+            // serializes its live map internally; no stop/start (and therefore
+            // no interruption to the surviving streams) is needed here.
             if (encoded_pub_) {
-                std::vector<const EncoderCfg*> missing;
                 for (const auto& enc : config_.encoders) {
                     if (!enc.enabled) continue;
                     if (encoded_pub_->has_stream(enc.stream_name)) continue;
-                    missing.push_back(&enc);
-                }
-                if (!missing.empty()) {
-                    encoded_pub_->stop();
-                    for (const auto* enc : missing) {
-                        EncodedPublisher::StreamConfig esc;
-                        esc.name   = enc->stream_name;
-                        esc.codec  = enc->codec;
-                        esc.width  = enc->width;
-                        esc.height = enc->height;
-                        encoded_pub_->add_stream(esc, config_.encoded_pub_dir);
-                        HAL_LOG_INFO("CameraDaemon: (re)registered '%s' with EncodedPublisher",
-                                     enc->stream_name.c_str());
-                    }
-                    if (!encoded_pub_->start()) {
-                        HAL_LOG_WARNING("CameraDaemon: EncodedPublisher restart after re-registration failed");
-                    }
+                    EncodedPublisher::StreamConfig esc;
+                    esc.name   = enc.stream_name;
+                    esc.codec  = enc.codec;
+                    esc.width  = enc.width;
+                    esc.height = enc.height;
+                    encoded_pub_->add_stream(esc, config_.encoded_pub_dir);
+                    HAL_LOG_INFO("CameraDaemon: (re)registered '%s' with EncodedPublisher",
+                                 enc.stream_name.c_str());
                 }
             }
 
@@ -6712,13 +8057,101 @@ void CameraDaemon::add_stream(const aipc::camera::AddStreamRequest& request,
             return;
         }
 
+        // Adding one stream rebuilds the complete MediaLibrary pipeline, so
+        // every encoder receives a new frontend generation. Hold all encoder
+        // input while the rebuilt video contexts are rebound and the persisted
+        // ISP/OSD state is replayed. Otherwise the first IDR can itself contain
+        // an unprimed/default-IQ frame; waiting for an IDR at the socket layer
+        // cannot hide that corrupt frame.
+        const bool can_gate_layout_feed =
+            encoder_auto_feed_enabled_.load() && media_ops->set_encoder_auto_feed;
+        bool layout_feed_gated = false;
+        auto set_layout_auto_feed = [&](bool enable, const char* phase) {
+            if (!can_gate_layout_feed) return;
+            const int ar = media_ops->set_encoder_auto_feed(media_ctx_, enable);
+            if (ar < 0) {
+                HAL_LOG_WARNING("CameraDaemon: set_encoder_auto_feed(%s) %s failed: %d",
+                                enable ? "true" : "false", phase, ar);
+                return;
+            }
+            layout_feed_gated = !enable;
+            HAL_LOG_INFO("CameraDaemon: encoder auto-feed %s %s",
+                         enable ? "resumed" : "gated", phase);
+        };
+        // Gate+drain BEFORE any state change below (AF stop, feed gate,
+        // destroy_all): a wedged force_idr must abort the add with the
+        // daemon exactly as it was — an abort after the feed gate would
+        // leave the encoders starved and the stream black.
+        RebuildGateGuard rebuild_gate(encoder_mgr_.get());
+        if (!rebuild_gate.ok()) {
+            response.set_success(false);
+            response.set_message("keyframe request wedged in the encoder; stream add aborted, retry after recovery");
+            return;
+        }
+
+        // The add tears down and rebuilds the medialib pipeline (resync below
+        // rebinds the video context); pause the auto-iris monitor across it —
+        // RAII so the failure-recovery path that rebinds AF resumes it too.
+        AutoIrisMediaPause auto_iris_media_pause(this);
+
+        auto recover_stream_add = [&]() {
+            const bool rebound =
+                resync_video_source_from_media_pipeline("stream-add failure recovery");
+            if (!recover_encoder_registrations_after_teardown_abort(
+                    "stream-add failure recovery")) {
+                force_supervisor_restart_after_encoder_recovery_failure(
+                    "stream-add failure recovery");
+            }
+            restore_image_config_if_cached();
+            reapply_isp_config_after_pipeline_rebuild("stream-add failure recovery");
+            reapply_osd_config_after_pipeline_rebuild("stream-add failure recovery");
+
+            std::vector<std::string> encoder_ids;
+            {
+                std::shared_lock<std::shared_mutex> map_lock(op_mu_);
+                for (const auto& [media_id, config_name] : encoder_name_map_) {
+                    (void)config_name;
+                    encoder_ids.push_back(media_id);
+                }
+            }
+            // force_keyframe() deliberately rejects calls while the rebuild
+            // gate is raised. Drop the gate only after all contexts and image
+            // state are stable, then arm IDRs before reopening encoder input.
+            rebuild_gate.release();
+            for (const auto& media_id : encoder_ids) {
+                encoder_mgr_->force_keyframe(media_id);
+            }
+            if (layout_feed_gated) {
+                set_layout_auto_feed(true, "after stream-add failure recovery");
+            }
+            if (autofocus_controller_ && rebound) {
+                autofocus_controller_->update_video_context(video_source_->video_ctx());
+                autofocus_controller_->start();
+            }
+        };
+
+        if (autofocus_controller_) {
+            autofocus_controller_->stop();
+            autofocus_controller_->invalidate_anchor("stream layout changing");
+        }
+
         // Release op_mu_ before destroy_all / HAL calls to avoid AB-BA deadlock
         // (same pattern as remove_stream — see deadlock analysis there).
         lock.unlock();
 
+        set_layout_auto_feed(false, "before stream addition");
+
         // Destroy all local encoder entries before pipeline reconfig —
         // their HalCodecContext pointers will be invalidated.
-        encoder_mgr_->destroy_all();
+        if (!encoder_mgr_->destroy_all()) {
+            // (Unreachable with the gate above — defense-in-depth.) The AF
+            // stop and feed gate have already happened, so run the same
+            // recovery the HAL-failure paths use before refusing.
+            recover_stream_add();
+            response.set_success(false);
+            response.set_message("encoder teardown timed out on a wedged keyframe call; retry after recovery");
+            return;
+        }
 
         // Build configs
         HalMediaAddCodecConfig mac{};
@@ -6756,6 +8189,7 @@ void CameraDaemon::add_stream(const aipc::camera::AddStreamRequest& request,
             if (ret < 0) {
                 HAL_LOG_ERROR("CameraDaemon: add_codec_stream for '%s' failed: %d",
                               stream_id.c_str(), ret);
+                recover_stream_add();
                 response.set_success(false);
                 response.set_message("add_codec_stream failed: " + std::to_string(ret));
                 return;
@@ -6772,16 +8206,23 @@ void CameraDaemon::add_stream(const aipc::camera::AddStreamRequest& request,
                         rmc.stream_id = stream_id.c_str();
                         media_ops->remove_codec_stream(media_ctx_, &rmc);
                     }
+                    recover_stream_add();
                     response.set_success(false);
                     response.set_message("add_video_stream failed: " + std::to_string(vret));
                     return;
                 }
             }
         } else if (ret < 0) {
+            recover_stream_add();
             response.set_success(false);
             response.set_message("No stream addition API available");
             return;
         }
+
+        // A full MediaLibrary reinit may restore the HAL's default feed state.
+        // Close that window again before any new EncoderManager subscriptions
+        // are installed and before replaying the tuned image state.
+        set_layout_auto_feed(false, "before stream-add state replay");
 
         // Derive the actual media-pipeline name from the HAL codec list.
         // The new stream is the one whose codec_name is NOT yet in encoder_name_map_.
@@ -6808,7 +8249,7 @@ void CameraDaemon::add_stream(const aipc::camera::AddStreamRequest& request,
 
         // Enable automatic frontend->encoder forwarding for the new stream.
         // Use the media-pipeline name (sink-style) for the auto-feed call.
-        if (encoder_auto_feed_enabled_.load()) {
+        if (encoder_auto_feed_enabled_.load() && !layout_feed_gated) {
             if (!media_ops->set_encoder_auto_feed_for_stream) {
                 HAL_LOG_WARNING("CameraDaemon: auto-feed enabled but HAL lacks per-stream setter; fallback to global behavior");
             } else if (media_ops->set_encoder_auto_feed_for_stream(media_ctx_, media_name.c_str(), true) < 0) {
@@ -6819,7 +8260,10 @@ void CameraDaemon::add_stream(const aipc::camera::AddStreamRequest& request,
 
         // Reacquire lock for config_ / encoder_name_map_ mutations
         lock.lock();
+        {
+            std::lock_guard<std::mutex> enc_lk(enc_name_mu_);
         encoder_name_map_[media_name] = stream_id;
+        }
         HAL_LOG_INFO("CameraDaemon: encoder_name_map[%s] = %s", media_name.c_str(), stream_id.c_str());
 
         // Update config
@@ -6848,23 +8292,52 @@ void CameraDaemon::add_stream(const aipc::camera::AddStreamRequest& request,
         // callbacks that try to acquire op_mu_ (read) via output_fn_.
         lock.unlock();
 
-        // Update video_source_ contexts — add_streams_batch may have rebuilt
-        // the pipeline and freed old video contexts, leaving stale pointers.
-        if (media_ops->get_video_list && video_source_) {
-            void* video_list = nullptr;
-            uint32_t video_count = 0;
-            if (media_ops->get_video_list(media_ctx_, &video_list, &video_count) >= 0
-                && video_list && video_count > 0) {
-                video_source_->init_from_context(static_cast<void**>(video_list), video_count);
-
-                bind_video_source_callbacks();
-                for (auto& slot : video_source_->streams()) {
-                    video_source_->start_stream(slot.name);
-                }
-            }
+        // Both video and codec contexts are owned by the rebuilt MediaLibrary.
+        // Rebind them before replaying controls that dereference video_ctx().
+        const bool video_source_rebound =
+            resync_video_source_from_media_pipeline("stream addition");
+        if (!resync_encoders_from_media_pipeline() &&
+            !recover_encoder_registrations_after_teardown_abort(
+                "stream-add encoder resync")) {
+            force_supervisor_restart_after_encoder_recovery_failure(
+                "stream-add encoder resync");
         }
 
-        resync_encoders_from_media_pipeline();
+        restore_image_config_if_cached();
+        reapply_isp_config_after_pipeline_rebuild("stream addition");
+        reapply_osd_config_after_pipeline_rebuild("stream addition");
+
+        // Arm every rebuilt encoder for a clean first frame while feeding is
+        // still gated. The first frontend buffer released below is therefore
+        // encoded as an IDR from the replayed, stable pipeline state.
+        std::vector<std::string> rebuilt_encoder_ids;
+        {
+            std::shared_lock<std::shared_mutex> map_lock(op_mu_);
+            rebuilt_encoder_ids.reserve(encoder_name_map_.size());
+            for (const auto& [media_id, config_name] : encoder_name_map_) {
+                (void)config_name;
+                rebuilt_encoder_ids.push_back(media_id);
+            }
+        }
+        rebuild_gate.release();
+        for (const auto& media_id : rebuilt_encoder_ids) {
+            const int kf = encoder_mgr_->force_keyframe(media_id);
+            if (kf < 0) {
+                HAL_LOG_WARNING("CameraDaemon: force keyframe for %s after stream addition failed: %d",
+                                media_id.c_str(), kf);
+            }
+        }
+        set_layout_auto_feed(true, "after stream-add state replay");
+
+        if (autofocus_controller_ && video_source_rebound) {
+            autofocus_controller_->update_video_context(video_source_->video_ctx());
+            autofocus_controller_->invalidate_anchor("stream layout changed");
+            autofocus_controller_->start();
+        } else if (autofocus_controller_) {
+            HAL_LOG_WARNING("CameraDaemon: autofocus remains stopped after stream addition "
+                            "because VideoSource rebind failed");
+        }
+
         lock.lock();
         HAL_LOG_INFO("CameraDaemon: Stream '%s' added via HAL incremental (no interruption) (%ux%u %s %ubps) media_name=%s",
                      stream_id.c_str(), request.width(), request.height(),
@@ -6985,10 +8458,29 @@ void CameraDaemon::remove_stream(const std::string& stream_name,
         return;
     }
 
+    // Gate+drain BEFORE the config edits below: a wedged force_idr must
+    // abort the removal with config_ and HAL in agreement — an abort after
+    // the erase would leave the stream live at the HAL level but gone from
+    // the config (an unremovable zombie on retry).
+    RebuildGateGuard rebuild_gate(encoder_mgr_.get());
+    if (!rebuild_gate.ok()) {
+        response.set_success(false);
+        response.set_message("keyframe request wedged in the encoder; stream removal aborted, retry after recovery");
+        return;
+    }
+
+    // The removal reconfigures the media pipeline below (encoder teardown +
+    // stream remove rebuild) and can reallocate the video context — pause
+    // the auto-iris monitor across it (RAII: the abort/rollback paths that
+    // restore the encoders resume it too).
+    AutoIrisMediaPause auto_iris_media_pause(this);
+
     // Find and remove from config
     bool found = false;
+    EncoderCfg removed_encoder{};
     for (auto it = config_.encoders.begin(); it != config_.encoders.end(); ++it) {
         if (it->stream_name == stream_name) {
+            removed_encoder = *it;  // rollback copy (drain-abort path)
             config_.encoders.erase(it);
             found = true;
             break;
@@ -7088,9 +8580,13 @@ void CameraDaemon::remove_stream(const std::string& stream_name,
     }
 
     // Remove from streams config
+    StreamCfg removed_stream{};
+    bool stream_cfg_removed = false;
     for (auto it = config_.streams.begin(); it != config_.streams.end(); ++it) {
         if (it->name == stream_name) {
+            removed_stream = *it;  // rollback copy (drain-abort path)
             config_.streams.erase(it);
+            stream_cfg_removed = true;
             break;
         }
     }
@@ -7120,15 +8616,70 @@ void CameraDaemon::remove_stream(const std::string& stream_name,
     auto* media_ops = hal_loader_ ? hal_loader_->media() : nullptr;
     lock.unlock();
 
-    if (media_ops && media_ctx_) {
-        // Disable auto-feed before removing, so no frames are delivered during teardown
-        if (encoder_auto_feed_enabled_.load() && media_ops->set_encoder_auto_feed_for_stream) {
-            media_ops->set_encoder_auto_feed_for_stream(media_ctx_, enc_name.c_str(), false);
+    // Removing one stream rebuilds the complete MediaLibrary pipeline (the
+    // HAL remove call routes to a full ML destroy+recreate that also restarts
+    // the pipeline), so every REMAINING encoder receives a new frontend
+    // generation too. Hold encoder input while the rebuilt contexts are
+    // rebound and the persisted ISP/OSD state is replayed. Otherwise resync
+    // re-subscribes mid-GOP of the restarted encoders and still-connected
+    // clients' first packets are P-frames referencing an IDR they never saw
+    // — a brief corruption flash on the surviving stream. Mirrors the
+    // add_stream gating.
+    const bool can_gate_layout_feed =
+        encoder_auto_feed_enabled_.load() && media_ops && media_ops->set_encoder_auto_feed;
+    bool layout_feed_gated = false;
+    auto set_layout_auto_feed = [&](bool enable, const char* phase) {
+        if (!can_gate_layout_feed) return;
+        const int ar = media_ops->set_encoder_auto_feed(media_ctx_, enable);
+        if (ar < 0) {
+            HAL_LOG_WARNING("CameraDaemon: set_encoder_auto_feed(%s) %s failed: %d",
+                            enable ? "true" : "false", phase, ar);
+            return;
         }
+        layout_feed_gated = !enable;
+        HAL_LOG_INFO("CameraDaemon: encoder auto-feed %s %s",
+                     enable ? "resumed" : "gated", phase);
+    };
+
+    set_layout_auto_feed(false, "before stream removal");
+
+    if (media_ops && media_ctx_) {
 
         // Destroy ALL local encoder entries first — their codec_ctx pointers
         // will be invalidated by the pipeline reconfig below.
-        encoder_mgr_->destroy_all();
+        if (!encoder_mgr_->destroy_all()) {
+            // Restore the config edits, then finish the non-atomic teardown
+            // and re-register every encoder against the still-live pipeline.
+            {
+                std::unique_lock<std::shared_mutex> relock(op_mu_);
+                if (found) config_.encoders.push_back(removed_encoder);
+                if (stream_cfg_removed) config_.streams.push_back(removed_stream);
+            }
+            if (!recover_encoder_registrations_after_teardown_abort(
+                    "stream removal teardown abort")) {
+                force_supervisor_restart_after_encoder_recovery_failure(
+                    "stream removal teardown abort");
+            }
+
+            std::vector<std::string> encoder_ids;
+            {
+                std::shared_lock<std::shared_mutex> map_lock(op_mu_);
+                for (const auto& [media_id, config_name] : encoder_name_map_) {
+                    (void)config_name;
+                    encoder_ids.push_back(media_id);
+                }
+            }
+            rebuild_gate.release();
+            for (const auto& media_id : encoder_ids) {
+                encoder_mgr_->force_keyframe(media_id);
+            }
+            if (layout_feed_gated) {
+                set_layout_auto_feed(true, "removal aborted");
+            }
+            response.set_success(false);
+            response.set_message("encoder teardown timed out; live streams were restored, retry the operation");
+            return;
+        }
 
         // Use batch remove to commit both codec + video removal in a single
         // apply_profile_override_and_refresh, avoiding a double pipeline stop/start.
@@ -7166,8 +8717,18 @@ void CameraDaemon::remove_stream(const std::string& stream_name,
         }
     } else {
         // Non-FROM_MEDIA path: just destroy the one encoder
-        encoder_mgr_->destroy(enc_name);
+        if (!encoder_mgr_->destroy(enc_name)) {
+            response.set_success(false);
+            response.set_message("encoder teardown timed out on a wedged keyframe call; retry after recovery");
+            return;
+        }
     }
+
+    // A full MediaLibrary reinit restores the HAL's default feed state and
+    // has already started the pipeline inside the removal call. Close that
+    // window before the rebuilt encoder subscriptions go live and before
+    // replaying the tuned image state.
+    set_layout_auto_feed(false, "before stream-removal state replay");
 
     // Update video_source_ contexts — remove_streams_batch may have rebuilt
     // the pipeline and freed old video contexts, leaving stale pointers.
@@ -7205,6 +8766,7 @@ void CameraDaemon::remove_stream(const std::string& stream_name,
     // by a different stream, relabeling that stream.
     {
         std::unique_lock<std::shared_mutex> map_lock(op_mu_);
+        std::lock_guard<std::mutex> enc_lk(enc_name_mu_);
         for (auto it = encoder_name_map_.begin(); it != encoder_name_map_.end(); ++it) {
             if (it->second == stream_name) {
                 video_name_map_.erase(it->first);
@@ -7215,10 +8777,39 @@ void CameraDaemon::remove_stream(const std::string& stream_name,
     }
 
     // Rebuild encoder entries from new codec list (fresh HalCodecContext pointers).
-    resync_encoders_from_media_pipeline();
+    if (!resync_encoders_from_media_pipeline() &&
+        !recover_encoder_registrations_after_teardown_abort(
+            "stream-removal encoder resync")) {
+        force_supervisor_restart_after_encoder_recovery_failure(
+            "stream-removal encoder resync");
+    }
     restore_image_config_if_cached();
     reapply_osd_config_after_pipeline_rebuild("stream removal");
     reapply_isp_config_after_pipeline_rebuild("stream removal");
+
+    // Arm every surviving encoder for a clean first frame while feeding is
+    // still gated. The first frontend buffer released below is therefore
+    // encoded as an IDR from the replayed, stable pipeline state.
+    if (encoder_mgr_ && layout_feed_gated) {
+        std::vector<std::string> surviving_encoder_ids;
+        {
+            std::shared_lock<std::shared_mutex> map_lock(op_mu_);
+            surviving_encoder_ids.reserve(encoder_name_map_.size());
+            for (const auto& [media_id, config_name] : encoder_name_map_) {
+                (void)config_name;
+                surviving_encoder_ids.push_back(media_id);
+            }
+        }
+        rebuild_gate.release();
+        for (const auto& media_id : surviving_encoder_ids) {
+            const int kf = encoder_mgr_->force_keyframe(media_id);
+            if (kf < 0) {
+                HAL_LOG_WARNING("CameraDaemon: force keyframe for %s after stream removal failed: %d",
+                                media_id.c_str(), kf);
+            }
+        }
+    }
+    set_layout_auto_feed(true, "after stream-removal state replay");
 
     // EncodedPublisher: close UDS socket and remove stream entry.
     if (encoded_pub_)
@@ -7253,13 +8844,15 @@ bool CameraDaemon::backup_profile(const std::string& path) {
     return true;
 }
 
-bool CameraDaemon::switch_profile(const std::string& profile_name, std::string* message) {
-    return switch_profile_internal(profile_name, true, message);
+bool CameraDaemon::switch_profile(const std::string& profile_name, std::string* message,
+                                  uint64_t verify_budget_ms) {
+    return switch_profile_internal(profile_name, true, message, verify_budget_ms);
 }
 
 bool CameraDaemon::switch_profile_internal(const std::string& profile_name,
                                            bool restart_af,
-                                           std::string* message) {
+                                           std::string* message,
+                                           uint64_t verify_budget_ms) {
     // Throttle gate 1/3 — reject a switch while another is already in flight.
     // op_mu_ is intentionally released around the blocking HAL switch and through
     // the verify/rollback windows below; without this guard a second concurrent
@@ -7279,6 +8872,12 @@ bool CameraDaemon::switch_profile_internal(const std::string& profile_name,
     }
     std::unique_lock<std::shared_mutex> lock(op_mu_);
     auto* media_ops = hal_loader_ ? hal_loader_->media() : nullptr;
+    // The profile switch can fully reinit medialib and reallocate the video
+    // context the auto-iris monitor samples exposure through — pause it for
+    // the whole switch (RAII: the verify/rollback exits resume it too; this
+    // also spans the set_imaging_mode callers, which drive this three times
+    // per day/night transition).
+    AutoIrisMediaPause auto_iris_media_pause(this);
 
     if (!media_ops || !media_ctx_) {
         HAL_LOG_ERROR("CameraDaemon: Cannot switch profile without media pipeline");
@@ -7328,6 +8927,23 @@ bool CameraDaemon::switch_profile_internal(const std::string& profile_name,
     HAL_LOG_INFO("CameraDaemon: Switching to profile '%s' (current: '%s')...",
                  profile_name.c_str(), prev_profile.c_str());
 
+    // Gate force_keyframe() and DRAIN BEFORE the AF stop and the consumer
+    // stops below: the publisher's stop() joins the keyframe worker, and a
+    // worker blocked inside a wedged force_idr would hang that join forever —
+    // the bounded drain here is what turns the hang into a clean abort. On
+    // abort NOTHING has been stopped yet (AF included) — the RPC surfaces a
+    // retryable cause. The gate then stays up across the switch (borrowed
+    // codec contexts are freed and re-created by the rebuild).
+    RebuildGateGuard rebuild_gate(encoder_mgr_.get());
+    if (!rebuild_gate.ok()) {
+        HAL_LOG_ERROR("CameraDaemon: profile switch to '%s' aborted — keyframe call wedged in HAL",
+                      profile_name.c_str());
+        if (message) {
+            *message = "keyframe request wedged in the encoder; profile switch aborted, retry after recovery";
+        }
+        return false;
+    }
+
 #ifdef HAS_GRPC
     if (restart_af && autofocus_controller_) {
         autofocus_controller_->stop();
@@ -7375,6 +8991,7 @@ bool CameraDaemon::switch_profile_internal(const std::string& profile_name,
     // 2. Switch profile (MediaLibrary handles pipeline restart internally).
     // force_recycle=false: normal switch — let same-layout take the fast path; the frame verify below
     // catches the 0-frame case and the rollback there uses force_recycle=true.
+    // (rebuild gate raised + drained above, before the consumer stops)
     int ret = media_ops->switch_profile(media_ctx_, profile_name.c_str(), false);
     if (ret < 0) {
         HAL_LOG_ERROR("CameraDaemon: switch_profile to '%s' failed: %d, rolling back to '%s'",
@@ -7406,7 +9023,7 @@ bool CameraDaemon::switch_profile_internal(const std::string& profile_name,
         // A failed forward switch whose rollback is ALSO black leaves the user on a
         // dead pipeline — verify and surface it. get_stream_status() reports the
         // truth independently; this log is the operator-facing signal.
-        if (!prev_profile.empty() && !verify_primary_stream_frames(5000)) {
+        if (!prev_profile.empty() && !verify_primary_stream_frames(verify_budget_ms)) {
             HAL_LOG_ERROR("CameraDaemon: rollback to '%s' after forward-switch failure "
                           "produces no frames — pipeline degraded; manual restart may be needed",
                           prev_profile.c_str());
@@ -7485,24 +9102,32 @@ bool CameraDaemon::switch_profile_internal(const std::string& profile_name,
                 "encoder_name_map_ is empty (ownership unknown)",
                 zombie_codecs.size());
         } else if (!zombie_codecs.empty()) {
-            if (encoder_mgr_) {
-                encoder_mgr_->destroy_all();
-            }
-            for (const auto& zc : zombie_codecs) {
+            const bool teardown_ok = !encoder_mgr_ || encoder_mgr_->destroy_all();
+            if (!teardown_ok) {
+                // Wedged force_idr occupies a codec ctx — purging the zombies
+                // now would free it mid-call. Skip this reconcile round; the
+                // next switch/consumer restart retries the cleanup.
                 HAL_LOG_WARNING(
-                    "CameraDaemon: profile switch resurrected unowned stream '%s' "
-                    "(in HAL but not in config) — removing it to keep runtime == config",
-                    zc.c_str());
-                if (media_ops->set_encoder_auto_feed_for_stream) {
-                    media_ops->set_encoder_auto_feed_for_stream(media_ctx_, zc.c_str(), false);
-                }
-                if (media_ops->remove_streams_batch) {
-                    int rr = media_ops->remove_streams_batch(media_ctx_, zc.c_str());
-                    if (rr < 0) {
-                        HAL_LOG_WARNING(
-                            "CameraDaemon: zombie remove_streams_batch('%s') failed: %d "
-                            "(stream stays live; a later RemoveStream will retry the heal)",
-                            zc.c_str(), rr);
+                    "CameraDaemon: zombie reconcile skipped — encoder "
+                    "teardown timed out on a wedged keyframe call");
+            }
+            if (teardown_ok) {
+                for (const auto& zc : zombie_codecs) {
+                    HAL_LOG_WARNING(
+                        "CameraDaemon: profile switch resurrected unowned stream '%s' "
+                        "(in HAL but not in config) — removing it to keep runtime == config",
+                        zc.c_str());
+                    if (media_ops->set_encoder_auto_feed_for_stream) {
+                        media_ops->set_encoder_auto_feed_for_stream(media_ctx_, zc.c_str(), false);
+                    }
+                    if (media_ops->remove_streams_batch) {
+                        int rr = media_ops->remove_streams_batch(media_ctx_, zc.c_str());
+                        if (rr < 0) {
+                            HAL_LOG_WARNING(
+                                "CameraDaemon: zombie remove_streams_batch('%s') failed: %d "
+                                "(stream stays live; a later RemoveStream will retry the heal)",
+                                zc.c_str(), rr);
+                        }
                     }
                 }
             }
@@ -7672,6 +9297,7 @@ bool CameraDaemon::switch_profile_internal(const std::string& profile_name,
     lock.unlock();
 
     resync_encoders_from_media_pipeline();
+    rebuild_gate.release();  // new codec contexts registered
 #ifdef HAS_GRPC
     reapply_osd_config_after_pipeline_rebuild("profile switch");
     reapply_isp_config_after_pipeline_rebuild("profile switch");
@@ -7710,7 +9336,7 @@ bool CameraDaemon::switch_profile_internal(const std::string& profile_name,
     // frozen black screen. op_mu_ is NOT held here (released above), matching
     // the existing HAL-call windows — no AB-BA with on_packet.
     {
-        constexpr uint64_t kVerifyBudgetMs = 5000;  // total time we wait for a frame
+        const uint64_t kVerifyBudgetMs = verify_budget_ms;  // total time we wait for a frame
 
         std::string primary_stream;
         bool verified = verify_primary_stream_frames(kVerifyBudgetMs, &primary_stream);
@@ -7748,26 +9374,42 @@ bool CameraDaemon::switch_profile_internal(const std::string& profile_name,
             }
 
             // Stop consumers before the rollback HAL switch, mirroring the
-            // forward flow: switch_profile restarts the pipeline internally and
-            // would race running consumer threads. restart_consumers_after_failure()
-            // below is NOT safe to call while they're already running
-            // (EncodedPublisher::start would leak epoll fds + spawn dup threads).
-#ifdef HAS_GRPC
-            if (autofocus_controller_) {
-                autofocus_controller_->stop();
-                autofocus_controller_->invalidate_anchor("post-switch verify rollback");
+            // forward flow: switch_profile restarts the pipeline internally
+            // and would race running consumer threads, and the consumer
+            // restart below is NOT safe while they're already running
+            // (EncodedPublisher::start would leak epoll fds).
+            // Gate+drain BEFORE the AF stop and the consumer stops below:
+            // stop() joins the keyframe worker, which hangs forever if it is
+            // blocked inside a wedged force_idr. On timeout leave AF and the
+            // consumers running on the (failing) new profile and report
+            // honestly — a stopped-but-unrestartable pipeline is strictly
+            // worse.
+            RebuildGateGuard rollback_gate(encoder_mgr_.get());
+            const bool rollback_clear_to_run = rollback_gate.ok();
+            if (!rollback_clear_to_run) {
+                HAL_LOG_ERROR("CameraDaemon: rollback to '%s' aborted — keyframe call wedged in HAL",
+                              prev_profile.c_str());
             }
+            if (rollback_clear_to_run) {
+#ifdef HAS_GRPC
+                if (autofocus_controller_) {
+                    autofocus_controller_->stop();
+                    autofocus_controller_->invalidate_anchor("post-switch verify rollback");
+                }
 #endif
-            if (encoded_pub_) encoded_pub_->stop();
-            if (rtsp_server_) rtsp_server_->stop();
-            if (fd_pub_) fd_pub_->stop();
+                if (encoded_pub_) encoded_pub_->stop();
+                if (rtsp_server_) rtsp_server_->stop();
+                if (fd_pub_) fd_pub_->stop();
+            }
 
             bool rolled_back = false;
-            if (!prev_profile.empty()) {  // mirror the ret<0 rollback guard
+            if (rollback_clear_to_run && !prev_profile.empty()) {  // mirror the ret<0 rollback guard
                 // force_recycle=true: the forward switch left a media graph that reports RUNNING but
                 // emits 0 frames (that's why we're here). The same-layout fast path would only reconnect
                 // bridges and NOT reset the wedged graph — forcing the full stop/start recycle is what
                 // turns a double-black into self-healing instead of requiring a reboot.
+                // Rollback re-switches profiles: same freed-context window
+                // (gate raised + drained above, before the consumer stops).
                 int rb = media_ops->switch_profile(media_ctx_, prev_profile.c_str(), true);
                 if (rb < 0) {
                     HAL_LOG_ERROR("CameraDaemon: rollback to '%s' after verify-fail also failed: %d",
@@ -7779,6 +9421,7 @@ bool CameraDaemon::switch_profile_internal(const std::string& profile_name,
                     // (The ret<0 path skips this: a failed forward switch may not
                     // have touched the pipeline, so old contexts can stay valid.)
                     resync_encoders_from_media_pipeline();
+                    rollback_gate.release();  // rolled-back codec contexts registered
 #ifdef HAS_GRPC
                     reapply_osd_config_after_pipeline_rebuild("profile switch rollback");
                     reapply_isp_config_after_pipeline_rebuild("profile switch rollback");
@@ -7788,7 +9431,9 @@ bool CameraDaemon::switch_profile_internal(const std::string& profile_name,
                                  prev_profile.c_str());
                 }
             }
-            restart_consumers_after_failure();
+            if (rollback_clear_to_run) {
+                restart_consumers_after_failure();
+            }
 
             // Verify the rolled-back pipeline ALSO produces frames. The rollback can
             // itself fail to produce video (e.g. CMA further fragmented by the double
@@ -7837,6 +9482,323 @@ bool CameraDaemon::switch_profile_internal(const std::string& profile_name,
         illumination_controller_->set_active_profile(profile_name);
     }
     return true;
+}
+
+void CameraDaemon::poll_pipeline_stall_diagnostics() {
+    if (!encoder_mgr_) return;
+
+    // An intentional profile/stream/transform rebuild can legitimately pause
+    // frames.  Probe every transition mutex without waiting; if any operation
+    // owns one, skip this sample rather than emitting a misleading stall dump.
+    // std::try_lock releases any earlier acquisitions on failure, so this adds
+    // no new lock-order dependency among otherwise independent operations.
+    std::unique_lock<std::mutex> profile_probe(profile_switch_mu_, std::defer_lock);
+    std::unique_lock<std::mutex> stream_probe(stream_op_mu_, std::defer_lock);
+    std::unique_lock<std::mutex> reconfig_probe(pipeline_reconfig_mu_, std::defer_lock);
+    std::unique_lock<std::mutex> transform_probe(transform_mu_, std::defer_lock);
+    if (std::try_lock(profile_probe, stream_probe, reconfig_probe,
+                      transform_probe) != -1) {
+        return;
+    }
+
+    std::string primary_config_name;
+    std::string primary_media_name;
+    /* All enabled (config_name, media_name) pairs — the feed-stall path below
+     * must see secondary streams a healthy primary would otherwise mask. */
+    std::vector<std::pair<std::string, std::string>> enabled_streams;
+    {
+        // config_.encoders and the media-name map can be rebuilt by live RPCs.
+        // Snapshot only the primary identity under the normal lock order, then
+        // perform all potentially slower stats reads without op_mu_.
+        std::shared_lock<std::shared_mutex> op_lock(op_mu_, std::try_to_lock);
+        if (!op_lock.owns_lock()) return;
+        for (const auto& encoder : config_.encoders) {
+            if (!encoder.enabled) continue;
+            if (primary_config_name.empty()) primary_config_name = encoder.stream_name;
+            enabled_streams.emplace_back(encoder.stream_name, std::string());
+        }
+        if (primary_config_name.empty() && !config_.encoders.empty()) {
+            primary_config_name = config_.encoders.front().stream_name;
+        }
+        primary_media_name = primary_config_name;
+        std::lock_guard<std::mutex> map_lock(enc_name_mu_);
+        for (const auto& [media_name, config_name] : encoder_name_map_) {
+            if (config_name == primary_config_name) {
+                primary_media_name = media_name;
+            }
+            for (auto& [cfg, media] : enabled_streams) {
+                if (cfg == config_name) {
+                    media = media_name;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (primary_media_name.empty() ||
+        !encoder_mgr_->seen_first_packet(primary_media_name)) {
+        return;
+    }
+
+    const uint64_t encoded_gap_ms =
+        encoder_mgr_->ms_since_last_packet(primary_media_name);
+    const auto now = std::chrono::steady_clock::now();
+
+    /* Feed-stall recovery: raw frames flow but some enabled stream's encoded
+     * output has been silent past the snapshot threshold — the persistent
+     * add_buffer-reject signature (frontend callback runs, encoder input
+     * refused; the HAL names the cause via FEED_STALL_ALARM). Rebuild the
+     * pipeline (re-creates the encoder appsrc chain), paced by a cooldown
+     * because the same caps/layout fault would otherwise loop rebuilds.
+     * Checked before the primary-only latch logic so a healthy primary
+     * cannot mask a starved secondary. The four op mutexes taken at entry
+     * serialize this against concurrent switch/reconfigure/transform. */
+    {
+        std::string feed_stalled_config;
+        uint64_t feed_stalled_gap_ms = 0;
+        for (const auto& [cfg_name, media_name] : enabled_streams) {
+            if (media_name.empty() || !encoder_mgr_->seen_first_packet(media_name)) {
+                continue;
+            }
+            const uint64_t gap = encoder_mgr_->ms_since_last_packet(media_name);
+            if (gap >= kPipelineStallSnapshotMs && gap > feed_stalled_gap_ms) {
+                feed_stalled_gap_ms = gap;
+                feed_stalled_config = cfg_name;
+            }
+        }
+        if (!feed_stalled_config.empty() && now >= next_feed_stall_escalation_allowed_) {
+            /* Raw sanity: escalate only when raw frames still arrive — a full
+             * raw+encoded outage is the vendor pipeline-death signature whose
+             * supervisor-restart path below handles it. */
+            const uint64_t feed_raw_gap_ms = frame_router_
+                ? frame_router_->ms_since_last_frame(feed_stalled_config) : UINT64_MAX;
+            const uint64_t primary_raw_gap_ms = frame_router_
+                ? frame_router_->ms_since_last_frame(primary_config_name) : UINT64_MAX;
+            if (feed_raw_gap_ms != UINT64_MAX &&
+                feed_raw_gap_ms < kPipelineStallSnapshotMs &&
+                primary_raw_gap_ms != UINT64_MAX &&
+                primary_raw_gap_ms < kPipelineStallSnapshotMs) {
+                /* Escalate to the supervisor restart rather than an in-place
+                 * HAL rebuild: the rebuild destroys the whole MediaLibrary
+                 * anyway (same all-streams outage), but the daemon-side
+                 * consumer recovery it requires (encoder resync, video-source
+                 * rebind, OSD/ISP replay, publisher restart) is chained off
+                 * the RPC paths' lock discipline and is not safe to replicate
+                 * from this monitor thread — a half-recovered rebuild left
+                 * every stream dark in device testing. A fresh process
+                 * rebuilds the world the same way boot does (verified
+                 * 15-20s end-to-end recovery). */
+                HAL_LOG_ERROR("CameraDaemon: FEED_STALL_RESTART stream=%s "
+                              "encoded_gap_ms=%lu raw_gap_ms=%llu — encoder input "
+                              "starved while raw flows; supervisor restart",
+                              feed_stalled_config.c_str(),
+                              static_cast<unsigned long>(feed_stalled_gap_ms),
+                              static_cast<unsigned long long>(feed_raw_gap_ms));
+                /* Feed cooldown first (a persistent fault must not flap):
+                 * one escalation per window, then the ledger below caps the
+                 * total at kPipelineRecoveryMaxAttempts per 10min. */
+                next_feed_stall_escalation_allowed_ = now + kFeedStallEscalationCooldown;
+                if (!reserve_pipeline_recovery_attempt()) return;
+                std::fflush(nullptr);
+                std::_Exit(EXIT_FAILURE);
+            }
+        }
+    }
+
+    if (!pipeline_stall_snapshot_latched_) {
+        if (encoded_gap_ms < kPipelineStallSnapshotMs) return;
+        pipeline_stall_snapshot_latched_ = true;
+        pipeline_stall_recovery_decided_ = false;
+        pipeline_stall_started_at_ =
+            now - std::chrono::milliseconds(encoded_gap_ms);
+        emit_pipeline_stall_snapshot(primary_config_name, primary_media_name,
+                                     encoded_gap_ms);
+        return;
+    }
+
+    if (encoded_gap_ms < kPipelineRecoveryFreshMs) {
+        const auto outage_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            now - pipeline_stall_started_at_).count();
+        HAL_LOG_INFO("CameraDaemon: PIPELINE_STALL_RECOVERED primary=%s media=%s "
+                     "outage_ms=%lld encoded_seq=%lu raw_seq=%lu",
+                     primary_config_name.c_str(), primary_media_name.c_str(),
+                     static_cast<long long>(outage_ms),
+                     static_cast<unsigned long>(
+                         encoder_mgr_->packet_sequence(primary_media_name)),
+                     static_cast<unsigned long>(frame_router_
+                         ? frame_router_->frame_sequence(primary_config_name) : 0));
+        pipeline_stall_snapshot_latched_ = false;
+        pipeline_stall_recovery_decided_ = false;
+        pipeline_stall_started_at_ = {};
+        return;
+    }
+
+    // Encoder-only outages have separate recovery paths and must not restart a
+    // healthy raw pipeline. The AI-denoise failure stops both raw and encoded
+    // frames; once that state persists through the poll after the snapshot,
+    // MediaLibrary cannot revive its exited denoise Gst task in place.
+    const uint64_t raw_gap_ms = frame_router_
+        ? frame_router_->ms_since_last_frame(primary_config_name) : UINT64_MAX;
+    const bool raw_stalled = raw_gap_ms == UINT64_MAX ||
+        raw_gap_ms >= kPipelineStallSnapshotMs;
+    if (!pipeline_stall_recovery_decided_ && raw_stalled) {
+        pipeline_stall_recovery_decided_ = true;
+        if (!reserve_pipeline_recovery_attempt()) return;
+
+        HAL_LOG_ERROR("CameraDaemon: PIPELINE_AUTO_RECOVERY restarting process "
+                      "primary=%s media=%s encoded_gap_ms=%lu raw_gap_ms=%lld",
+                      primary_config_name.c_str(), primary_media_name.c_str(),
+                      static_cast<unsigned long>(encoded_gap_ms),
+                      raw_gap_ms == UINT64_MAX ? -1LL
+                          : static_cast<long long>(raw_gap_ms));
+        std::fflush(nullptr);
+        // Avoid destructing a wedged vendor pipeline. camera-daemon.service has
+        // Restart=always and recreates MediaLibrary (including its denoise pool)
+        // from a clean process after RestartSec.
+        std::_Exit(EXIT_FAILURE);
+    }
+}
+
+void CameraDaemon::emit_pipeline_stall_snapshot(
+    const std::string& primary_config_name,
+    const std::string& primary_media_name,
+    uint64_t encoded_gap_ms) {
+    struct StreamIdentity {
+        std::string config_name;
+        std::string media_name;
+        bool enabled = false;
+    };
+    /* Trailing-op query used per stream below; NULL on older HALs (fields
+     * simply print zero). */
+    auto* media_ops = hal_loader_ ? hal_loader_->media() : nullptr;
+    std::vector<StreamIdentity> streams;
+    {
+        std::shared_lock<std::shared_mutex> op_lock(op_mu_);
+        std::unordered_map<std::string, std::string> names;
+        {
+            std::lock_guard<std::mutex> map_lock(enc_name_mu_);
+            names = encoder_name_map_;
+        }
+        streams.reserve(config_.encoders.size());
+        for (const auto& encoder : config_.encoders) {
+            StreamIdentity identity;
+            identity.config_name = encoder.stream_name;
+            identity.media_name = encoder.stream_name;
+            identity.enabled = encoder.enabled;
+            for (const auto& [media_name, config_name] : names) {
+                if (config_name == identity.config_name) {
+                    identity.media_name = media_name;
+                    break;
+                }
+            }
+            streams.push_back(std::move(identity));
+        }
+    }
+
+    const uint64_t primary_raw_gap_ms = frame_router_
+        ? frame_router_->ms_since_last_frame(primary_config_name) : UINT64_MAX;
+    const bool raw_stalled = primary_raw_gap_ms == UINT64_MAX ||
+        primary_raw_gap_ms >= kPipelineStallSnapshotMs;
+    const char* scope = raw_stalled
+        ? "UPSTREAM_OR_MEDIALIB_RAW_PATH"
+        : "ENCODER_OR_ENCODED_BRIDGE";
+
+    HAL_LOG_ERROR("CameraDaemon: PIPELINE_STALL_SNAPSHOT begin primary=%s "
+                  "media=%s encoded_gap_ms=%lu raw_gap_ms=%lld scope=%s",
+                  primary_config_name.c_str(), primary_media_name.c_str(),
+                  static_cast<unsigned long>(encoded_gap_ms),
+                  primary_raw_gap_ms == UINT64_MAX ? -1LL
+                      : static_cast<long long>(primary_raw_gap_ms),
+                  scope);
+
+    if (frame_router_) {
+        const RouterDebugSnapshot router = frame_router_->get_debug_snapshot();
+        HAL_LOG_ERROR("CameraDaemon: PIPELINE_STALL_ROUTER queue=%zu/8 "
+                      "outstanding=%zu oldest_outstanding_ms=%lu subscribers=%zu",
+                      router.dispatch_queue_depth, router.outstanding_frames,
+                      static_cast<unsigned long>(router.oldest_outstanding_ms),
+                      router.active_subscribers);
+    }
+
+    if (watchdog_) {
+        const WatchdogStats watchdog = watchdog_->get_stats();
+        HAL_LOG_ERROR("CameraDaemon: PIPELINE_STALL_WATCHDOG tracked=%lu "
+                      "in_use=%lu oldest_held_ms=%lu reclaimed=%lu "
+                      "in_use_reclaimed=%lu warnings=%lu",
+                      static_cast<unsigned long>(watchdog.tracked_frames),
+                      static_cast<unsigned long>(watchdog.in_use_frames),
+                      static_cast<unsigned long>(watchdog.oldest_held_ms),
+                      static_cast<unsigned long>(watchdog.total_reclaimed),
+                      static_cast<unsigned long>(watchdog.total_in_use_reclaimed),
+                      static_cast<unsigned long>(watchdog.total_warnings));
+    }
+
+    if (encoded_pub_) {
+        const auto queue = encoded_pub_->get_queue_debug_stats();
+        HAL_LOG_ERROR("CameraDaemon: PIPELINE_STALL_PUBLISHER_QUEUE depth=%zu/%zu "
+                      "high_watermark=%zu",
+                      queue.depth, queue.capacity, queue.high_watermark);
+    }
+
+    for (const auto& stream : streams) {
+        const uint64_t raw_sequence = frame_router_
+            ? frame_router_->frame_sequence(stream.config_name) : 0;
+        const uint64_t raw_gap_ms = frame_router_
+            ? frame_router_->ms_since_last_frame(stream.config_name) : UINT64_MAX;
+        const RouterStreamStats router_stats = frame_router_
+            ? frame_router_->get_stats(stream.config_name) : RouterStreamStats{};
+        const uint64_t encoder_sequence = encoder_mgr_
+            ? encoder_mgr_->packet_sequence(stream.media_name) : 0;
+        const uint64_t encoder_gap_ms = encoder_mgr_
+            ? encoder_mgr_->ms_since_last_packet(stream.media_name) : UINT64_MAX;
+
+        EncodedPublisher::StreamDropStats publisher{};
+        const bool have_publisher = encoded_pub_ &&
+            encoded_pub_->get_stream_stats(stream.config_name, &publisher);
+        const uint64_t average_packet_bytes = have_publisher &&
+            publisher.packets_published > 0
+                ? publisher.bytes_published / publisher.packets_published : 0;
+
+        /* Auto-feed health (trailing HAL op; older HALs omit the fields).
+         * Distinguishes "encoder starved because its input rejects buffers"
+         * (feed_fail>0) from an upstream/raw outage in one glance. */
+        HalFeedHealth feed{};
+        const bool have_feed = media_ops && media_ops->get_feed_health &&
+            media_ops->get_feed_health(media_ctx_,
+                                       stream.media_name.c_str(), &feed) == HAL_OK;
+
+        HAL_LOG_ERROR("CameraDaemon: PIPELINE_STALL_STREAM config=%s media=%s "
+                      "enabled=%d raw_seq=%lu raw_gap_ms=%lld raw_received=%lu "
+                      "raw_dropped=%lu raw_reclaimed=%lu encoded_seq=%lu "
+                      "encoded_gap_ms=%lld pub_packets=%lu pub_keyframes=%lu "
+                      "avg_packet_bytes=%lu pub_queue_drops=%lu "
+                      "client_drops=%lu client_failures=%lu clients=%u "
+                      "feed_fail=%u feed_ret=%d feed_stalled=%u",
+                      stream.config_name.c_str(), stream.media_name.c_str(),
+                      stream.enabled ? 1 : 0,
+                      static_cast<unsigned long>(raw_sequence),
+                      raw_gap_ms == UINT64_MAX ? -1LL
+                          : static_cast<long long>(raw_gap_ms),
+                      static_cast<unsigned long>(router_stats.frames_received),
+                      static_cast<unsigned long>(router_stats.frames_dropped),
+                      static_cast<unsigned long>(router_stats.force_reclaimed),
+                      static_cast<unsigned long>(encoder_sequence),
+                      encoder_gap_ms == UINT64_MAX ? -1LL
+                          : static_cast<long long>(encoder_gap_ms),
+                      static_cast<unsigned long>(publisher.packets_published),
+                      static_cast<unsigned long>(publisher.keyframes_published),
+                      static_cast<unsigned long>(average_packet_bytes),
+                      static_cast<unsigned long>(publisher.queue_overflow_drops),
+                      static_cast<unsigned long>(publisher.client_send_drops),
+                      static_cast<unsigned long>(publisher.client_send_failures),
+                      publisher.clients,
+                      have_feed ? feed.consecutive_failures : 0u,
+                      have_feed ? static_cast<int>(feed.last_return_code) : 0,
+                      (have_feed && feed.stalled) ? 1u : 0u);
+    }
+
+    dump_pipeline_thread_wait_snapshot();
+    HAL_LOG_ERROR("CameraDaemon: PIPELINE_STALL_SNAPSHOT end");
 }
 
 bool CameraDaemon::verify_primary_stream_frames(uint64_t budget_ms, std::string* primary_out) {
@@ -7998,11 +9960,6 @@ bool CameraDaemon::reconfigure_pipeline(const aipc::camera::ReconfigurePipelineR
         }
     }
 
-    if (autofocus_controller_) {
-        autofocus_controller_->stop();
-        autofocus_controller_->invalidate_anchor("media pipeline rebuilt");
-    }
-
     // 1. Build HAL reconfig struct
     std::map<std::string, std::string> payload_name_by_sink;
     std::vector<HalPipelineStreamConfig> hal_streams(req_streams.size());
@@ -8052,6 +10009,29 @@ bool CameraDaemon::reconfigure_pipeline(const aipc::camera::ReconfigurePipelineR
     hal_reconfig.streams = hal_streams.data();
     hal_reconfig.stream_count = static_cast<uint32_t>(hal_streams.size());
 
+    // Gate force_keyframe() and DRAIN BEFORE stopping consumers: stop()
+    // joins the keyframe worker, and a worker blocked inside a wedged
+    // force_idr would hang that join forever. The gate then stays up across
+    // the rebuild below (borrowed codec contexts are freed and re-created).
+    RebuildGateGuard rebuild_gate(encoder_mgr_.get());
+    if (!rebuild_gate.ok()) {
+        // Nothing stopped (including AF), pipeline untouched — refuse the reconfigure.
+        HAL_LOG_ERROR("CameraDaemon: pipeline reconfigure aborted — keyframe call wedged in HAL");
+        response.set_success(false);
+        response.set_message("Encoder keyframe request is wedged; reconfigure aborted, retry after the encoder recovers");
+        return false;
+    }
+
+    // Full medialib rebuild below reallocates the video context the
+    // auto-iris monitor samples exposure through — pause it across the
+    // rebuild (RAII: the failure-restart paths that rebind AF resume it).
+    AutoIrisMediaPause auto_iris_media_pause(this);
+
+    if (autofocus_controller_) {
+        autofocus_controller_->stop();
+        autofocus_controller_->invalidate_anchor("media pipeline rebuilt");
+    }
+
     // 2. Stop consumers
     if (encoded_pub_) encoded_pub_->stop();
     if (rtsp_server_) rtsp_server_->stop();
@@ -8088,7 +10068,8 @@ bool CameraDaemon::reconfigure_pipeline(const aipc::camera::ReconfigurePipelineR
     // Holding op_mu_ (write) here causes AB-BA deadlock.
     lock.unlock();
 
-    // 3. Reconfigure pipeline (~2s)
+    // 3. Reconfigure pipeline (~2s) — gate raised + drained above, before
+    // the consumer stops.
     auto start_time = std::chrono::steady_clock::now();
     int ret = media_ops->reconfigure_pipeline(media_ctx_, &hal_reconfig);
     auto end_time = std::chrono::steady_clock::now();
@@ -8239,7 +10220,11 @@ bool CameraDaemon::reconfigure_pipeline(const aipc::camera::ReconfigurePipelineR
             // encoder_name_map_ instead of assigned by list index. Otherwise
             // removing "sub" would relabel third's codec as "sub" (resurrecting
             // the removed stream in config while third silently disappears).
-            const auto old_encoder_names = encoder_name_map_;
+            std::unordered_map<std::string, std::string> old_encoder_names;
+            {
+                std::lock_guard<std::mutex> enc_lk(enc_name_mu_);
+                old_encoder_names = encoder_name_map_;
+            }
             std::unordered_map<std::string, EncoderCfg> old_encoders;
             for (const auto& e : config_.encoders) {
                 if (old_encoders.count(e.stream_name)) {
@@ -8251,7 +10236,10 @@ bool CameraDaemon::reconfigure_pipeline(const aipc::camera::ReconfigurePipelineR
             }
 
             config_.encoders.clear();
-            encoder_name_map_.clear();
+            {
+                std::lock_guard<std::mutex> enc_lk(enc_name_mu_);
+                encoder_name_map_.clear();
+            }
             void** clist = static_cast<void**>(codec_list);
             const char* kCanonicalEncNames[] = {"main", "sub", "third"};
             bool enc_canonical_used[3] = {false, false, false};
@@ -8334,7 +10322,10 @@ bool CameraDaemon::reconfigure_pipeline(const aipc::camera::ReconfigurePipelineR
                 }
                 config_.encoders.push_back(ec);
 
+                {
+                    std::lock_guard<std::mutex> enc_lk(enc_name_mu_);
                 encoder_name_map_[pipeline_name] = display_name;
+                }
             }
 
             // Config entries whose encoder is gone from the pipeline are NOT
@@ -8359,6 +10350,7 @@ bool CameraDaemon::reconfigure_pipeline(const aipc::camera::ReconfigurePipelineR
     lock.unlock();
 
     resync_encoders_from_media_pipeline();
+    rebuild_gate.release();  // rebuilt codec contexts registered
     restore_image_config_if_cached();
     reapply_osd_config_after_pipeline_rebuild("pipeline reconfigure");
     reapply_isp_config_after_pipeline_rebuild("pipeline reconfigure");
@@ -8445,10 +10437,17 @@ bool CameraDaemon::reconfigure_pipeline(const aipc::camera::ReconfigurePipelineR
 
 void CameraDaemon::shutdown() {
     HAL_LOG_INFO("CameraDaemon: Shutting down...");
+    // Latch before anything is stopped: an in-flight media rebuild draining
+    // inside stop_grpc_server() below must not restart the auto-iris monitor
+    // after the explicit stop that follows.
+    auto_iris_shutdown_.store(true, std::memory_order_release);
 
     // Stop the light-sensor auto monitor first so it cannot fire a mode switch
-    // (which touches illumination/media) during teardown.
+    // (which touches illumination/media) during teardown. Same ordering for the
+    // auto-iris monitor: it writes the aperture through the lens service that
+    // the gRPC teardown below destroys.
     stop_light_monitor();
+    stop_auto_iris(/*reopen=*/true);
 
 #ifdef HAS_GRPC
     stop_grpc_server();
@@ -8481,6 +10480,25 @@ void CameraDaemon::shutdown() {
     //    destructor times out waiting for buffers and then crashes (SIGSEGV)
     //    during forced cleanup.
 
+    // Gate+drain BEFORE stopping the publisher: stop() joins the keyframe
+    // worker, which blocks forever inside a wedged force_idr. If the drain
+    // times out there is NO safe way to continue orderly shutdown: joining
+    // the worker hangs (publisher stop here AND its destructor later), and
+    // tearing down media / dlclose-ing the HAL would pull code out from
+    // under the still-running worker — a hang or a crash, not a shutdown.
+    // Force a process exit instead: no unwinding, no destructors, no
+    // dlclose; the supervisor restarts the daemon. This is the documented
+    // backstop for a wedged force_idr discovered at shutdown.
+    RebuildGateGuard shutdown_gate(encoder_mgr_.get());
+    if (!shutdown_gate.ok()) {
+        HAL_LOG_ERROR("CameraDaemon: shutdown with a keyframe call wedged in "
+                      "the HAL — forcing process exit for supervisor restart "
+                      "(orderly teardown would join the wedged worker or "
+                      "unload the HAL underneath it)");
+        std::fflush(nullptr);
+        std::_Exit(EXIT_FAILURE);
+    }
+
     // 3a. Stop encoded publisher (consumes encoder packets)
     if (encoded_pub_) {
         encoded_pub_->stop();
@@ -8492,8 +10510,24 @@ void CameraDaemon::shutdown() {
     }
 
     // 3c. Destroy encoders (release resize output buffers via from_media path)
-    if (encoder_mgr_) {
-        encoder_mgr_->destroy_all();
+    if (encoder_mgr_ &&
+        !encoder_mgr_->destroy_all_with_retries(kShutdownTeardownAttempts,
+                                                kShutdownTeardownBackoffMs)) {
+        // destroy_all() failing here means tombstones stay parked: a packet
+        // callback could not be proven quiesced (or a creation is still
+        // inside the HAL). Continuing the teardown below would deinit the
+        // media pipeline and dlclose the HAL while a copied callback still
+        // runs inside them — a use-after-free — and the residual tombstones
+        // would make ~EncoderManager call the about-to-be-unloaded ops again
+        // during member destruction. Same forced-exit backstop as a wedged
+        // force_idr: no unwinding, no destructors, supervisor restart.
+        HAL_LOG_ERROR("CameraDaemon: shutdown cannot prove encoder callback "
+                      "quiescence after %d attempts — forcing process exit "
+                      "for supervisor restart (orderly teardown would free "
+                      "the pipeline/HAL under a live packet callback)",
+                      kShutdownTeardownAttempts);
+        std::fflush(nullptr);
+        std::_Exit(EXIT_FAILURE);
     }
 
     // 3d. Stop FD publisher (releases DMA-BUF references)

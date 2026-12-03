@@ -157,7 +157,9 @@ int ModelManager::register_model(const std::string& model_id,
                                  const std::string& variant,
                                  const std::string& model_type,
                                  std::string* why,
-                                 uint32_t batch_size) {
+                                 uint32_t batch_size,
+                                 float estimated_tops,
+                                 uint32_t estimated_memory) {
     std::unique_lock lock(mu_);
 
     if (models_.count(model_id)) {
@@ -229,6 +231,16 @@ int ModelManager::register_model(const std::string& model_id,
                      "transient=%d, keeping stored flag",
                      model_id.c_str(), transient, models_[model_id].transient);
         }
+        // Estimates are descriptive metadata, not part of the executable
+        // registration identity. Let a later owner fill a previously unknown
+        // value without rebuilding the shared HAL session; the first known
+        // estimate wins when callers disagree.
+        if (models_[model_id].estimated_tops <= 0.0f && estimated_tops > 0.0f) {
+            models_[model_id].estimated_tops = estimated_tops;
+        }
+        if (models_[model_id].estimated_memory == 0 && estimated_memory > 0) {
+            models_[model_id].estimated_memory = estimated_memory;
+        }
         if (!owner_id.empty()) {
             owners_[model_id].insert(owner_id);
             LOG_INFO("Model %s: added co-owner '%s' (total owners: %zu)",
@@ -274,6 +286,8 @@ int ModelManager::register_model(const std::string& model_id,
             alias.transient = transient;  // visibility is per-id, follows this registration
             alias.model_type = model_type; // decoding identity is per-id too: init_post_process
             alias.variant    = variant;    // gives the alias its own postprocess session
+            if (estimated_tops > 0.0f) alias.estimated_tops = estimated_tops;
+            if (estimated_memory > 0) alias.estimated_memory = estimated_memory;
             // The alias is a fresh registry entry: snapshot refcount starts at
             // 0 (the copy inherited the original's in-flight count). Shared
             // HAL session lifetimes are tracked separately by infer_refs_/
@@ -358,6 +372,8 @@ int ModelManager::register_model(const std::string& model_id,
     entry.model_type = model_type;
     entry.variant    = variant;
     entry.batch_size = infer_cfg.batch_size;
+    entry.estimated_tops = estimated_tops;
+    entry.estimated_memory = estimated_memory;
     entry.ref_count  = 0;
     entry.load_time  = std::time(nullptr);
 
@@ -523,8 +539,16 @@ int ModelManager::init_post_process(const std::string& model_id,
     // copies what it needs into merged_vendor_json.
     std::string detection_cfg_json;
     if (pp_cfg.type == HAL_POST_TYPE_DETECTION && !variant.empty()) {
-        if (variant.front() == '{') {
-            detection_cfg_json = variant;
+        // Trim before the shape decision, mirroring the keypoint branch: a
+        // blob with leading whitespace would otherwise take the bare-name
+        // path and get wrapped in a default config — the exact
+        // validated-but-ineffective class of failure this routing exists
+        // to prevent (the gRPC validator trims, this consumer must too).
+        std::string v_det = variant;
+        v_det.erase(0, v_det.find_first_not_of(" \t\r\n"));
+        v_det.erase(v_det.find_last_not_of(" \t\r\n") + 1);
+        if (!v_det.empty() && v_det.front() == '{') {
+            detection_cfg_json = v_det;
         } else {
             // Compose a FULL schema-valid blob around the bare backend_function
             // name. The legacy stub {"backend_function":"<name>"} is rejected by
@@ -545,7 +569,7 @@ int ModelManager::init_post_process(const std::string& model_id,
                      "\"max_boxes\":%u,"
                      "\"labels\":[\"unlabeled\",\"person\",\"vehicle\","
                      "\"face\",\"license_plate\"]}",
-                     variant.c_str(),
+                     v_det.c_str(),
                      pp_cfg.config.detection.nms_threshold,
                      pp_cfg.config.detection.confidence_threshold,
                      pp_cfg.config.detection.max_detections);
@@ -554,7 +578,7 @@ int ModelManager::init_post_process(const std::string& model_id,
                      "name — injecting a full default config_json around it "
                      "(detection_threshold=%.2f iou_threshold=%.2f "
                      "max_boxes=%u).",
-                     variant.c_str(),
+                     v_det.c_str(),
                      pp_cfg.config.detection.confidence_threshold,
                      pp_cfg.config.detection.nms_threshold,
                      pp_cfg.config.detection.max_detections);
@@ -577,14 +601,22 @@ int ModelManager::init_post_process(const std::string& model_id,
     // therefore MUST pass a JSON blob as the variant for pose models.
     std::string keypoint_cfg_json;
     if (pp_cfg.type == HAL_POST_TYPE_KEYPOINT && !variant.empty()) {
-        if (variant.front() == '{') {
-            keypoint_cfg_json = variant;
+        // Detect the blob on the TRIMMED spelling: the gRPC validator trims
+        // before its '{' check, so a hand-written blob with leading
+        // whitespace clears validation — judging it a bare name on the raw
+        // front() here would silently drop config_json and keep the
+        // facial-landmarks default. The trimmed blob is what HAL receives.
+        std::string v = variant;
+        v.erase(0, v.find_first_not_of(" \t\r\n"));
+        v.erase(v.find_last_not_of(" \t\r\n") + 1);
+        if (!v.empty() && v.front() == '{') {
+            keypoint_cfg_json = v;
         } else {
             LOG_WARN("init_post_process: keypoint variant='%s' is a bare name — "
                      "native_yolov8_pose cannot be set without a full config_json "
                      "blob; facial_landmarks_nv12 default will be used (fails on "
                      "COCO-17 pose HEFs). Pass a JSON blob instead.",
-                     variant.c_str());
+                     v.c_str());
         }
         if (!keypoint_cfg_json.empty())
             pp_cfg.config.keypoint.config_json = keypoint_cfg_json.c_str();

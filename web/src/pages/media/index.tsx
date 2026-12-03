@@ -1,11 +1,12 @@
-import { useCallback, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { AlertTriangle } from 'lucide-react';
 import { VideoStreamPlayer } from '@/lib/videoStream/player';
 import Player from '@/components/player/player';
 import MediaSettings from './components/MediaSettings';
 import { getItem } from '@/utils/storage';
 import { useMediaStatus } from './hooks/useMedia';
-import { useStreamFallback } from '@/hooks/useStreamFallback';
+import { isHevcSupported } from '@/lib/videoStream/hevcSupport';
 
 export default function Monitoring() {
   const { t } = useTranslation();
@@ -15,14 +16,31 @@ export default function Monitoring() {
     'main'
   );
   const [isEncoderConfiguring, setIsEncoderConfiguring] = useState(false);
+  const [isEncoderRestarting, setIsEncoderRestarting] = useState(false);
 
   const { data: mediaStatus } = useMediaStatus();
 
   const streams = mediaStatus?.streams ?? [];
 
-  const { effectiveStreamId, effectiveStreamInfo, codecNotice } =    useStreamFallback({ streams, activeStream });
+  const activeStreamInfo = streams.find(stream => stream.stream_id === activeStream);
+  const hevcSupported = useMemo(() => isHevcSupported(), []);
+  const [codecMismatch, setCodecMismatch] = useState(false);
+  const codec = activeStreamInfo?.codec?.toLowerCase();
 
-  const activeStreamInfo = effectiveStreamInfo;
+  useEffect(() => {
+    setCodecMismatch(false);
+  }, [activeStream, codec]);
+
+  useEffect(() => {
+    const handleError = (event: Event) => {
+      const { detail } = (event as CustomEvent<{ type?: string }>);
+      if (detail?.type === 'codec_mismatch') setCodecMismatch(true);
+    };
+    window.addEventListener('wv_error', handleError);
+    return () => window.removeEventListener('wv_error', handleError);
+  }, []);
+
+  const unsupportedPreview = codec === 'h265' && (!hevcSupported || codecMismatch);
 
   const handleStreamChange = (streamId: string) => {
     if (streamId === 'main' || streamId === 'sub' || streamId === 'third') {
@@ -36,8 +54,8 @@ export default function Monitoring() {
   // another stream is disabled: the backend rebuilds the remaining encoders,
   // which transiently report status 'starting' (no first frame yet) but still
   // have has_encoder === true.
-  const effectiveEnabled = !!effectiveStreamInfo
-    && !!effectiveStreamInfo.has_encoder;
+  const effectiveEnabled = !!activeStreamInfo
+    && !!activeStreamInfo.has_encoder;
 
   // Build a fresh authenticated WebSocket URL for the selected stream.
   const buildStreamUrl = useCallback((streamId: string) => {
@@ -52,47 +70,42 @@ export default function Monitoring() {
   // Incrementing the generation guarantees a different URL and a full Player
   // remount after every successful enable/disable operation.
   const [playerKey, setPlayerKey] = useState(0);
-  const currentStreamUrl = effectiveEnabled
-    ? `${buildStreamUrl(effectiveStreamId)}&reconnect=${playerKey}`
+  // Full codec/resolution changes rebuild the backend pipeline. Disconnect the
+  // old player immediately and reconnect only after the mutation's status poll
+  // completes, using the selected stream.
+  const currentStreamUrl = effectiveEnabled && !isEncoderRestarting && !unsupportedPreview
+    ? `${buildStreamUrl(activeStream)}&reconnect=${playerKey}`
     : '';
 
-  const handleStreamToggleSuccess = useCallback(
-    (streamId: string) => {
-      if (streamId !== effectiveStreamId) return;
-      setPlayerKey(key => key + 1);
-    },
-    [effectiveStreamId]
-  );
-
-  const noticeText = codecNotice
-    ? t(
-        `sys.monitoring.${codecNotice}`,
-        codecNotice === 'hevc_unsupported_fallback'
-          ? '当前浏览器不支持 H.265 解码，已切换为 H.264 播放'
-          : '当前浏览器不支持 H.265 解码，且无可用 H.264 码流'
-      )
-    : null;
+  const handleStreamToggleSuccess = useCallback((_streamId: string) => {
+    // A stream layout change recreates every encoder, even when the toggled
+    // stream is not the one currently displayed. Always give the active
+    // decoder a fresh URL/generation after the rebuild.
+    setPlayerKey(key => key + 1);
+  }, []);
 
   return (
     <div className="flex h-full w-full flex-col overflow-hidden bg-background md:flex-row">
       {/* Main Content Area */}
       <div className="flex w-full shrink-0 flex-col items-center justify-center pt-2 pb-1 md:h-full md:min-h-0 md:flex-1 md:shrink px-4 md:py-0">
-        {noticeText && (
-          <div className="w-full pb-1 text-[11px] leading-tight text-muted-foreground/70">
-            {noticeText}
-          </div>
-        )}
         <div className="relative aspect-video w-full max-w-full overflow-hidden rounded-xl bg-black my-2 md:max-w-none md:rounded-2xl">
-          <Player
-            key={`${effectiveStreamId}:${playerKey}`}
-            videoUrl={currentStreamUrl}
-            videoRendererInstance={playerRef}
-            streamWidth={activeStreamInfo?.width}
-            streamHeight={activeStreamInfo?.height}
-            objectFit="adaptive"
-            audioOverlay
-            configuring={isEncoderConfiguring}
-          />
+          {unsupportedPreview ? (
+            <div className="flex h-full items-center justify-center gap-2 px-6 text-center text-sm text-white" role="status">
+              <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
+              <span>{t('sys.monitoring.hevc_preview_unsupported', '当前浏览器不支持 H.265 预览，请切换到支持 H.265 的浏览器')}</span>
+            </div>
+          ) : (
+            <Player
+              videoUrl={currentStreamUrl}
+              videoRendererInstance={playerRef}
+              streamWidth={activeStreamInfo?.width}
+              streamHeight={activeStreamInfo?.height}
+              objectFit="adaptive"
+              audioOverlay
+              configuring={isEncoderConfiguring}
+              streamRestarting={isEncoderRestarting}
+            />
+          )}
         </div>
       </div>
 
@@ -112,6 +125,7 @@ export default function Monitoring() {
             onStreamChange={handleStreamChange}
             onStreamToggleSuccess={handleStreamToggleSuccess}
             onEncoderConfiguringChange={setIsEncoderConfiguring}
+            onEncoderRestartingChange={setIsEncoderRestarting}
           />
         </div>
       </div>

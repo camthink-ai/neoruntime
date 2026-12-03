@@ -87,6 +87,7 @@ export interface ISPConfig {
   exposure_time_us: number;
   gain: number;
   wdr_value: number;
+  noise_reduction: number;
   powerline_freq: 0 | 1 | 2;
   awb_index: number;
 }
@@ -336,4 +337,453 @@ export const rebootSystem = async () => {
   });
   // Simulate success
   return { success: true };
+};
+
+// ==================== Cellular (EM05) Types & API ====================
+
+export type CellularCarrierProfile = 'generic' | 'verizon';
+export type CellularIpType = 'ipv4' | 'ipv6' | 'ipv4v6';
+export type CellularAuth = 'none' | 'pap' | 'chap';
+export type CellularUsbnet = 'qmi' | 'ecm' | 'mbim';
+/** RAT preference via AT+QCFG="nwscanmode". EM05-G has no GSM. */
+export type CellularNetworkMode = 'auto' | 'lte' | 'wcdma';
+
+export interface CellularConfig {
+  /** Module GPIO power (master switch). */
+  enabled: boolean;
+  /** Cellular PDP / auto-dial (requires module power). */
+  data_enabled: boolean;
+  /** Quectel GNSS engine (requires module power). */
+  gnss_enabled: boolean;
+  apn: string;
+  user: string;
+  password: string;
+  auth: CellularAuth;
+  ip_type: CellularIpType;
+  pdp_cid: number;
+  carrier_profile: CellularCarrierProfile;
+  /** Quectel usbnet: qmi | mbim | ecm. */
+  usbnet: CellularUsbnet;
+  /** Preferred radio access: auto | lte | wcdma. */
+  network_mode: CellularNetworkMode;
+  /** Allow data roaming (AT+QCFG roamservice). */
+  roaming: boolean;
+  /** SIM PIN when the card requires unlock (optional). */
+  pin: string;
+  plmn: string;
+  lte_bands: string;
+  mtu: number;
+  mbn: string;
+}
+
+export interface CellularMBNEntry {
+  index: number;
+  selected: boolean;
+  activated: boolean;
+  name: string;
+}
+
+export type CellularCapability = 'pending' | 'supported' | 'unsupported';
+
+export interface CellularStatus {
+  module_present: boolean;
+  module?: string;
+  platform?: string;
+  sim_ready: boolean;
+  operator: string;
+  network?: string;
+  imei?: string;
+  iccid?: string;
+  imsi?: string;
+  msisdn?: string;
+  firmware?: string;
+  signal_rsrp: number | null;
+  signal_rsrq?: number | null;
+  reg_state: string;
+  connected: boolean;
+  iface: string;
+  ipv4: string;
+  ipv6: string;
+  dialer_ready?: boolean;
+  supported?: boolean;
+  capability?: CellularCapability;
+  message: string;
+  stub: boolean;
+}
+
+const CELLULAR_STORAGE_KEY = 'aipc.cellular.config';
+
+/** Factory defaults — keep in sync with handlers.defaultCellularConfig(). */
+const DEFAULT_CELLULAR_CONFIG: CellularConfig = {
+  enabled: true,
+  data_enabled: true,
+  gnss_enabled: true,
+  apn: '',
+  user: '',
+  password: '',
+  auth: 'none',
+  ip_type: 'ipv4v6',
+  pdp_cid: 1,
+  carrier_profile: 'generic',
+  usbnet: 'mbim',
+  network_mode: 'auto',
+  roaming: false,
+  pin: '',
+  plmn: '',
+  lte_bands: '',
+  mtu: 0,
+  mbn: '',
+};
+
+function readLocalCellularConfig(): CellularConfig {
+  try {
+    const raw = getItem(CELLULAR_STORAGE_KEY);
+    if (!raw) return { ...DEFAULT_CELLULAR_CONFIG };
+    const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    return { ...DEFAULT_CELLULAR_CONFIG, ...parsed };
+  } catch {
+    return { ...DEFAULT_CELLULAR_CONFIG };
+  }
+}
+
+function writeLocalCellularConfig(cfg: CellularConfig) {
+  try {
+    localStorage.setItem(CELLULAR_STORAGE_KEY, JSON.stringify(cfg));
+  } catch {
+    // ignore quota / private mode
+  }
+}
+
+const STUB_CELLULAR_STATUS: CellularStatus = {
+  module_present: false,
+  sim_ready: false,
+  operator: '',
+  network: '',
+  imei: '',
+  iccid: '',
+  imsi: '',
+  msisdn: '',
+  firmware: '',
+  signal_rsrp: null,
+  signal_rsrq: null,
+  reg_state: 'unknown',
+  connected: false,
+  iface: '',
+  ipv4: '',
+  ipv6: '',
+  message:
+    'Cellular backend is not ready yet. Kernel WWAN drivers / dialer service pending.',
+  stub: true,
+};
+
+export const fetchCellularStatus = async (): Promise<CellularStatus> => {
+  try {
+    const response = await request.get('/api/v1/cellular/status');
+    return { ...STUB_CELLULAR_STATUS, ...response.data, stub: false };
+  } catch {
+    return { ...STUB_CELLULAR_STATUS };
+  }
+};
+
+export type CellularGnssFix = 'none' | '2d' | '3d';
+
+export interface CellularGnssStatus {
+  enabled: boolean;
+  active: boolean;
+  fix: CellularGnssFix;
+  latitude: number | null;
+  longitude: number | null;
+  altitude: number | null;
+  hdop: number | null;
+  satellites: number | null;
+  utc?: string;
+  message: string;
+}
+
+const STUB_CELLULAR_GNSS_STATUS: CellularGnssStatus = {
+  enabled: false,
+  active: false,
+  fix: 'none',
+  latitude: null,
+  longitude: null,
+  altitude: null,
+  hdop: null,
+  satellites: null,
+  message: '',
+};
+
+export const fetchCellularGnssStatus = async (): Promise<CellularGnssStatus> => {
+  try {
+    const response = await request.get('/api/v1/cellular/gnss/status');
+    const data = (response as { data?: CellularGnssStatus }).data ?? response;
+    return { ...STUB_CELLULAR_GNSS_STATUS, ...(data as CellularGnssStatus) };
+  } catch {
+    return { ...STUB_CELLULAR_GNSS_STATUS };
+  }
+};
+
+export type CellularCapabilityStatus = {
+  capability: CellularCapability;
+  module_present: boolean;
+};
+
+export const fetchCellularCapability =  async (): Promise<CellularCapabilityStatus> => {
+    try {
+      const response = await request.get('/api/v1/cellular/capability');
+      return {
+        capability: 'unsupported',
+        module_present: false,
+        ...response.data,
+      };
+    } catch {
+      return { capability: 'unsupported', module_present: false };
+    }
+  };
+
+export const fetchCellularConfig = async (): Promise<CellularConfig> => {
+  try {
+    const response = await request.get('/api/v1/cellular/config');
+    return { ...DEFAULT_CELLULAR_CONFIG, ...response.data };
+  } catch {
+    return readLocalCellularConfig();
+  }
+};
+
+export const fetchCellularMBN = async (): Promise<CellularMBNEntry[]> => {
+  try {
+    const response = await request.get('/api/v1/cellular/mbn');
+    const data = (response as { data?: { entries?: CellularMBNEntry[] } }).data ?? response;
+    const { entries } = (data as { entries?: CellularMBNEntry[] });
+    return Array.isArray(entries) ? entries : [];
+  } catch {
+    return [];
+  }
+};
+
+function cellularApiErrorMessage(err: unknown): string | null {
+  // request.ts rejects either AxiosError or the bare response object.
+  const anyErr = err as {
+    response?: { status?: number; data?: { code?: number; error?: { detail?: string }; message?: string } };
+    status?: number;
+    data?: { code?: number; error?: { detail?: string }; message?: string };
+    message?: string;
+  };
+  const status = anyErr?.response?.status ?? anyErr?.status;
+  const body = anyErr?.response?.data ?? anyErr?.data;
+  if (status == null && body?.code == null) return null;
+  return body?.error?.detail || body?.message || anyErr?.message || `HTTP ${status}`;
+}
+
+export const updateCellularConfig = async (
+  data: Partial<CellularConfig>
+): Promise<CellularConfig> => {
+  const next = { ...readLocalCellularConfig(), ...data };
+  try {
+    const response = await request.put('/api/v1/cellular/config', next);
+    // Interceptor returns { code, data, message } on success.
+    const payload = (response as { data?: CellularConfig }).data ?? response;
+    const saved = { ...DEFAULT_CELLULAR_CONFIG, ...(payload as CellularConfig) };
+    writeLocalCellularConfig(saved);
+    return saved;
+  } catch (err) {
+    const detail = cellularApiErrorMessage(err);
+    if (detail) {
+      throw new Error(detail);
+    }
+    // True offline / no HTTP response: keep local stub behavior.
+    writeLocalCellularConfig(next);
+    return next;
+  }
+};
+
+export function applyCarrierProfile(
+  profile: CellularCarrierProfile,
+  current: CellularConfig
+): CellularConfig {
+  if (profile === 'verizon') {
+    return {
+      ...current,
+      carrier_profile: 'verizon',
+      apn: current.apn || 'vzwinternet',
+      pdp_cid: 3,
+      ip_type: 'ipv4v6',
+      auth: 'none',
+      usbnet: current.usbnet === 'ecm' ? 'ecm' : 'qmi',
+    };
+  }
+  return {
+    ...current,
+    carrier_profile: 'generic',
+    pdp_cid: current.pdp_cid === 3 ? 1 : current.pdp_cid,
+  };
+}
+
+export interface CellularDebugATResult {
+  ok: boolean;
+  message: string;
+  response: string;
+}
+
+export interface CellularDebugPingResult {
+  ok: boolean;
+  message: string;
+  output: string;
+  iface: string;
+}
+
+export const sendCellularAT = async (
+  command: string
+): Promise<CellularDebugATResult> => {
+  const response = await request.post('/api/v1/cellular/debug/at', { command });
+  const data = ((response as { data?: CellularDebugATResult }).data
+    ?? response) as Partial<CellularDebugATResult>;
+  return {
+    ok: Boolean(data.ok),
+    message: data.message ?? '',
+    response: data.response ?? '',
+  };
+};
+
+export const sendCellularPing = async (opts: {
+  host?: string;
+  count?: number;
+  iface?: string;
+}): Promise<CellularDebugPingResult> => {
+  const response = await request.post('/api/v1/cellular/debug/ping', opts);
+  const data = ((response as { data?: CellularDebugPingResult }).data
+    ?? response) as Partial<CellularDebugPingResult>;
+  return {
+    ok: Boolean(data.ok),
+    message: data.message ?? '',
+    output: data.output ?? '',
+    iface: data.iface ?? '',
+  };
+};
+
+export interface CellularQLogStatus {
+  ok: boolean;
+  available: boolean;
+  running: boolean;
+  binary: string;
+  port: string;
+  dm_port: string;
+  dir: string;
+  files: number;
+  bytes: number;
+  started_at: string;
+  message: string;
+}
+
+export interface CellularQLogActionResult {
+  ok: boolean;
+  message: string;
+  running?: boolean;
+  port?: string;
+  dir?: string;
+  binary?: string;
+  removed?: number;
+}
+
+export const fetchCellularQLogStatus =  async (): Promise<CellularQLogStatus> => {
+    const response = await request.get('/api/v1/cellular/debug/qlog');
+    const data = ((response as { data?: CellularQLogStatus }).data
+      ?? response) as Partial<CellularQLogStatus>;
+    return {
+      ok: Boolean(data.ok),
+      available: Boolean(data.available),
+      running: Boolean(data.running),
+      binary: data.binary ?? '',
+      port: data.port ?? '',
+      dm_port: data.dm_port ?? '',
+      dir: data.dir ?? '',
+      files: Number(data.files ?? 0),
+      bytes: Number(data.bytes ?? 0),
+      started_at: data.started_at ?? '',
+      message: data.message ?? '',
+    };
+  };
+
+export const startCellularQLog = async (opts?: {
+  port?: string;
+  max_mb?: number;
+  max_files?: number;
+}): Promise<CellularQLogActionResult> => {
+  const response = await request.post(
+    '/api/v1/cellular/debug/qlog/start',
+    opts ?? {}
+  );
+  const data = ((response as { data?: CellularQLogActionResult }).data
+    ?? response) as Partial<CellularQLogActionResult>;
+  return {
+    ok: Boolean(data.ok),
+    message: data.message ?? '',
+    running: data.running,
+    port: data.port,
+    dir: data.dir,
+    binary: data.binary,
+  };
+};
+
+export const stopCellularQLog =  async (): Promise<CellularQLogActionResult> => {
+    const response = await request.post('/api/v1/cellular/debug/qlog/stop');
+    const data = ((response as { data?: CellularQLogActionResult }).data
+      ?? response) as Partial<CellularQLogActionResult>;
+    return {
+      ok: Boolean(data.ok),
+      message: data.message ?? '',
+      running: data.running,
+    };
+  };
+
+export const clearCellularQLog =  async (): Promise<CellularQLogActionResult> => {
+    const response = await request.post('/api/v1/cellular/debug/qlog/clear');
+    const data = ((response as { data?: CellularQLogActionResult }).data
+      ?? response) as Partial<CellularQLogActionResult>;
+    return {
+      ok: Boolean(data.ok),
+      message: data.message ?? '',
+      removed: data.removed,
+    };
+  };
+
+export const downloadCellularQLog = async (): Promise<void> => {
+  const result = await request.get('/api/v1/cellular/debug/qlog/export', {
+    responseType: 'blob',
+  });
+  const blob = result as unknown as Blob;
+  if (!blob || blob.size === 0) {
+    throw new Error('Received empty QLog archive');
+  }
+  const url = window.URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `cellular-qlog-${new Date().toISOString().slice(0, 10)}.tar.gz`;
+  document.body.appendChild(a);
+  a.click();
+  window.URL.revokeObjectURL(url);
+  document.body.removeChild(a);
+};
+
+// ==================== Auto Iris (AF0832 aperture) API ====================
+
+export interface AutoIrisStatus {
+  enabled: boolean;
+  exposure_time_us: number;
+  gain: number;
+  iris_target: number;
+  iris_adc: number;
+  state: string;
+  reason: string;
+}
+
+export const fetchAutoIrisStatus = async (): Promise<AutoIrisStatus> => {
+  const response = await request.get('/api/v1/media/auto-iris-status');
+  return response.data;
+};
+
+export const setAutoIrisEnabled = async (
+  enabled: boolean
+): Promise<AutoIrisStatus> => {
+  const response = await request.put('/api/v1/media/auto-iris', { enabled });
+  return response.data;
 };

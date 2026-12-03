@@ -83,6 +83,9 @@ type Config struct {
 			InputPins     []uint32 `yaml:"input_pins"`
 			OutputPins    []uint32 `yaml:"output_pins"`
 		} `yaml:"gpio"`
+		Cellular struct {
+			HWProfile string `yaml:"hw_profile"`
+		} `yaml:"cellular"`
 	} `yaml:"capabilities"`
 
 	EventBus struct {
@@ -134,6 +137,11 @@ type DeviceControlServer struct {
 	eventSubsMu        sync.Mutex
 	eventSubs          map[chan *pb.DeviceEvent]struct{}
 	eventPollerStarted bool
+
+	// RS-485 RX hub: one shared upstream stream to camera-daemon
+	// (SubscribeRs485Rx), fanned out to per-subscriber channels with
+	// queue_size/drop_old policy. See rs485_hub.go.
+	rs485 *rs485Hub
 }
 
 type lensStatusCache struct {
@@ -160,6 +168,7 @@ func NewDeviceControlServer(cfg *Config, lensHal hal.LensHAL, cameraDaemonClient
 		cameraDaemonClient: cameraDaemonClient,
 		cameraDaemonConn:   cameraDaemonConn,
 	}
+	server.rs485 = newRs485Hub(cameraDaemonClient)
 
 	// Connect to Event Bus if enabled
 	if cfg.EventBus.Enabled && cfg.EventBus.Endpoint != "" {
@@ -735,7 +744,11 @@ func (s *DeviceControlServer) SetWhiteLight(ctx context.Context, req *pb.LightLe
 
 	if s.cameraDaemonClient != nil {
 		resp, err := s.cameraDaemonClient.SetLedDuty(ctx, &camerapb.SetLedDutyRequest{
-			LedId:       0, // white light
+			// MCU LED map (bsp_led_t): 0=IR near, 1=IR far, 2=white2 (dedicated
+			// TIM3_CH2), 3/4=white1/ir1 (shared TIM3_CH1). The old LedId:0 drove
+			// the NEAR IR fill light while every caller (aipc-cli "device light",
+			// the REST route name, the emitted event) said "white light".
+			LedId:       2, // white2: dedicated white channel
 			DutyPercent: uint32(req.Level),
 		})
 		if err != nil {
@@ -766,7 +779,7 @@ func (s *DeviceControlServer) SetIrLed(ctx context.Context, req *pb.LightLevelRe
 
 	if s.cameraDaemonClient != nil {
 		resp, err := s.cameraDaemonClient.SetLedDuty(ctx, &camerapb.SetLedDutyRequest{
-			LedId:       1, // IR LED
+			LedId:       1, // far IR fill light (MCU LED map: 0=IR near, 1=IR far, 2=white2, 3/4=shared)
 			DutyPercent: req.Level,
 		})
 		if err != nil {
@@ -798,8 +811,16 @@ func (s *DeviceControlServer) SetIrCut(ctx context.Context, req *pb.IrCutRequest
 		mode = 1
 	case pb.IrCutMode_IRCUT_DAY:
 		mode = 0
-	default: // AUTO → default to day
-		mode = 0
+	default:
+		// IRCUT_AUTO (also the proto3 default for an unset field): day/night
+		// auto-switching is a light-sensor policy that lives behind the
+		// imaging-mode endpoint. Silently mapping AUTO to day used to report
+		// success while forcing day mode (aipc-cli "device ircut auto" hit
+		// this); fail loudly and point at the real endpoint instead.
+		return &pb.Status{
+			Success: false,
+			Message: "AUTO is not supported on ir-cut; use imaging-mode with mode=auto",
+		}, nil
 	}
 
 	resp, err := s.cameraDaemonClient.SetIrCut(ctx, &camerapb.SetIrCutRequest{Mode: mode})
@@ -2216,6 +2237,10 @@ func main() {
 	// Device event poller (SubscribeEvents) — tied to the reconcile
 	// context so shutdown stops it.
 	deviceServer.StartEventPoller(reconcileCtx)
+
+	// RS-485 RX upstream (SubscribeRs485Rx) — same lifecycle as the poller;
+	// the pump itself starts lazily on the first subscriber.
+	deviceServer.rs485.Start(reconcileCtx)
 
 	// Handle shutdown gracefully
 	sigChan := make(chan os.Signal, 1)

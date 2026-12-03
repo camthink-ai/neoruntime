@@ -125,7 +125,7 @@ semantically (`1.9.0 < 1.10.0`). Checks, in order:
 
 Legacy images with no `/etc/aipc-os-release` at all allow the install with a
 warning. Packaging defaults `min_os_version = max_os_version = <current OS
-version>` (`AIPC_OS_VERSION ?= 1.12.0` in the Makefile), which is equivalent
+version>` (`AIPC_OS_VERSION ?= 1.13.0` in the Makefile), which is equivalent
 to an exact match; widen the range explicitly when a package is known to span
 OS versions.
 
@@ -317,7 +317,8 @@ Use this offline recovery procedure:
 
 1. Back up all required content from `/data` (legacy `p3`) to another host.
 2. Publish the matching `fitImage`, SWUpdate init image, and
-   `hailo-update-image-hailo15-ne503.swu` to the recovery/TFTP server.
+   `hailo-update-image-core-hailo15-ne503.swu` (core) or
+   `hailo-update-image-dev-hailo15-ne503.swu` (dev) to the recovery/TFTP server.
 3. Boot to the U-Boot menu and select **eMMC AB Board Init**. The configured
    update modes are `init-partitions-dual,init-scu-bl,copy-a`.
 4. Boot copy A and verify that `p1` through `p5` exist.

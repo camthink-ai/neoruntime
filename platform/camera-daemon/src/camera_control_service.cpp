@@ -57,7 +57,11 @@ void fill_infrared_status(const IlluminationStatus& status, bool success,
 } // namespace
 
 CameraControlServiceImpl::CameraControlServiceImpl(CameraDaemon* daemon)
-    : daemon_(daemon) {
+    : daemon_(daemon),
+      rs485_hal_sub_(std::make_unique<aipc::Rs485HalSubscription>(
+          &CameraControlServiceImpl::rs485_hal_subscribe_thunk,
+          &CameraControlServiceImpl::rs485_hal_unsubscribe_thunk,
+          this)) {
 }
 /* ~CameraControlServiceImpl is defined at the end of this file:
  * JpegShotState (held by unique_ptr) is incomplete until then. */
@@ -145,7 +149,10 @@ grpc::Status CameraControlServiceImpl::UpdateISPSettings(
         return grpc::Status(grpc::StatusCode::INTERNAL, "Daemon missing");
     }
 
-    HAL_LOG_INFO("[CameraControl] Update ISP: manual=%d B=%d C=%d S=%d Sh=%d AE=%d",
+    HAL_LOG_INFO("[CameraControl] Update ISP delta: present[M=%d B=%d C=%d S=%d Sh=%d AE=%d] "
+                 "values[M=%d B=%d C=%d S=%d Sh=%d AE=%d]",
+                 request->has_manual_mode(), request->has_brightness(), request->has_contrast(),
+                 request->has_saturation(), request->has_sharpness(), request->has_auto_exposure(),
                  request->manual_mode(), request->brightness(), request->contrast(),
                  request->saturation(), request->sharpness(), request->auto_exposure());
 
@@ -173,6 +180,59 @@ grpc::Status CameraControlServiceImpl::GetISPConfig(
     }
 
     daemon_->get_isp_config(*response);
+    return grpc::Status::OK;
+}
+
+grpc::Status CameraControlServiceImpl::GetAutoIrisStatus(
+    grpc::ServerContext* context,
+    const aipc::camera::Empty* request,
+    aipc::camera::AutoIrisStatus* response) {
+
+    if (!daemon_) {
+        return grpc::Status(grpc::StatusCode::INTERNAL, "Daemon missing");
+    }
+
+    CameraDaemon::AutoIrisPublicState st;
+    if (!daemon_->get_auto_iris_status(&st)) {
+        return grpc::Status(grpc::StatusCode::INTERNAL, "auto-iris status unavailable");
+    }
+    response->set_enabled(st.enabled);
+    response->set_exposure_time_us(st.exposure_time_us);
+    response->set_gain(st.gain);
+    response->set_iris_target(st.iris_target);
+    response->set_iris_adc(st.iris_adc);
+    response->set_state(st.state);
+    response->set_reason(st.reason);
+    return grpc::Status::OK;
+}
+
+grpc::Status CameraControlServiceImpl::SetAutoIrisEnabled(
+    grpc::ServerContext* context,
+    const aipc::camera::AutoIrisEnableRequest* request,
+    aipc::camera::AutoIrisEnableResponse* response) {
+
+    if (!daemon_) {
+        response->set_success(false);
+        response->set_message("CameraDaemon not initialized");
+        return grpc::Status(grpc::StatusCode::INTERNAL, "Daemon missing");
+    }
+
+    std::string error;
+    const bool ok = daemon_->set_auto_iris_enabled(request->enabled(), &error);
+    response->set_success(ok);
+    response->set_message(ok ? (request->enabled() ? "auto-iris enabled" : "auto-iris disabled (iris reopened)")
+                             : error);
+    CameraDaemon::AutoIrisPublicState st;
+    if (daemon_->get_auto_iris_status(&st)) {
+        aipc::camera::AutoIrisStatus* out = response->mutable_status();
+        out->set_enabled(st.enabled);
+        out->set_exposure_time_us(st.exposure_time_us);
+        out->set_gain(st.gain);
+        out->set_iris_target(st.iris_target);
+        out->set_iris_adc(st.iris_adc);
+        out->set_state(st.state);
+        out->set_reason(st.reason);
+    }
     return grpc::Status::OK;
 }
 
@@ -444,21 +504,32 @@ grpc::Status CameraControlServiceImpl::SwitchProfile(
 
     // Reject unknown profiles before touching the pipeline.
     auto profiles = daemon_->list_profiles();
-    if (std::find(profiles.begin(), profiles.end(), name) == profiles.end()) {
+
+    // The UI's "AI ISP off" target is the generic day name; resolve it to this
+    // unit's lens-specific day entry (per-lens IQ tuning) so clients never need
+    // to know the lens variant. After the allowlist: the UI contract keeps the
+    // generic name, and the resolved entry is what actually runs.
+    std::string target = name;
+    if (name == "Daylight_Basic" && daemon_->daylight_profile() != name) {
+        target = daemon_->daylight_profile();
+        HAL_LOG_INFO("[CameraControl] SwitchProfile: '%s' -> '%s' (per-lens day)",
+                     name.c_str(), target.c_str());
+    }
+    if (std::find(profiles.begin(), profiles.end(), target) == profiles.end()) {
         response->set_success(false);
-        response->set_message("profile '" + name + "' not found on device");
+        response->set_message("profile '" + target + "' not found on device");
         return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "unknown profile");
     }
 
     HAL_LOG_INFO("[CameraControl] SwitchProfile: '%s' (current: '%s')",
-                 name.c_str(), daemon_->get_current_profile().c_str());
+                 target.c_str(), daemon_->get_current_profile().c_str());
 
     // switch_profile is synchronous: it stops consumers, switches, and re-discovers
     // stream config before returning. The wall-clock duration IS the pipeline
     // interruption window the player must wait out before reconnecting.
     std::string message;
     auto t0 = std::chrono::steady_clock::now();
-    bool ok = daemon_->switch_profile(name, &message);
+    bool ok = daemon_->switch_profile(target, &message);
     auto t1 = std::chrono::steady_clock::now();
     uint32_t interrupt_ms = static_cast<uint32_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count());
@@ -1260,6 +1331,114 @@ grpc::Status CameraControlServiceImpl::Rs485Tx(
     resp->set_message(rc == 0 ? "OK" : ("HAL error: " + std::to_string(rc)));
 
     return grpc::Status::OK;
+}
+
+// ---- RS485 RX streaming ----------------------------------------------------
+
+void CameraControlServiceImpl::rs485_rx_trampoline(void* /*mcu_ctx*/,
+                                                   const uint8_t* data,
+                                                   uint16_t len,
+                                                   void* userdata) {
+    auto* self = static_cast<CameraControlServiceImpl*>(userdata);
+    self->rs485_hub_.publish(data, len);
+}
+
+void CameraControlServiceImpl::StopRs485Streams() {
+    /* Wakes every SubscribeRs485Rx handler (they poll the hub with a 250 ms
+     * tick); each then releases its share of the HAL subscription while the
+     * MCU context is still alive. */
+    rs485_hub_.shutdown();
+}
+
+int CameraControlServiceImpl::rs485_hal_subscribe_thunk(void* userdata) {
+    auto* self = static_cast<CameraControlServiceImpl*>(userdata);
+    if (!self->daemon_) {
+        return -1;
+    }
+    auto* hal = self->daemon_->hal_loader();
+    if (!hal || !hal->has_rs485() || !hal->rs485() || !hal->mcu_ctx()) {
+        return -1;
+    }
+    return hal->rs485()->subscribe(hal->mcu_ctx(), rs485_rx_trampoline, userdata);
+}
+
+int CameraControlServiceImpl::rs485_hal_unsubscribe_thunk(void* userdata) {
+    auto* self = static_cast<CameraControlServiceImpl*>(userdata);
+    if (!self->daemon_) {
+        return 0;
+    }
+    auto* hal = self->daemon_->hal_loader();
+    if (!hal || !hal->rs485()) {
+        return 0;
+    }
+    /* Runs only from a stream handler, i.e. while the gRPC server is up and
+     * the shared MCU context is alive — the HAL unregister dereferences it.
+     * It must never be called from the destructor: the lens service (and with
+     * it the MCU context) is torn down first, see ~CameraDaemon. */
+    return hal->rs485()->unsubscribe(hal->mcu_ctx());
+}
+
+grpc::Status CameraControlServiceImpl::SubscribeRs485Rx(
+    grpc::ServerContext* context,
+    const aipc::camera::Empty*,
+    grpc::ServerWriter<aipc::camera::Rs485RxEvent>* writer) {
+
+    if (!daemon_) {
+        return grpc::Status(grpc::StatusCode::INTERNAL, "Daemon missing");
+    }
+    auto* hal = daemon_->hal_loader();
+    if (!hal || !hal->has_rs485() || !hal->rs485() || !hal->mcu_ctx()) {
+        return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION, "RS485 HAL not loaded");
+    }
+
+    const int rc = rs485_hal_sub_->acquire();
+    if (rc != 0) {
+        return grpc::Status(grpc::StatusCode::INTERNAL,
+                            "HAL subscribe failed: " + std::to_string(rc));
+    }
+    /* One release() on every exit path below. */
+    struct ReleaseOnExit {
+        aipc::Rs485HalSubscription* sub;
+        ~ReleaseOnExit() { sub->release(); }
+    } release_on_exit{rs485_hal_sub_.get()};
+
+    HAL_LOG_INFO("[CameraControl] SubscribeRs485Rx: stream opened");
+
+    /* Daemon-level policy is fixed (bounded 16, drop-oldest): this hop has a
+     * single consumer (device-control), which enforces the per-subscriber
+     * queue_size/drop_old policy requested by SDK clients. */
+    auto sub = rs485_hub_.subscribe(aipc::Rs485EventHub::kDefaultQueueSize, /*drop_old=*/true);
+
+    aipc::Rs485Frame frame;
+    for (;;) {
+        const bool got = sub->next(&frame, std::chrono::milliseconds(250));
+        if (!got && !sub->alive()) {
+            break; /* hub shut down (daemon stopping) */
+        }
+        if (context->IsCancelled()) {
+            break;
+        }
+        if (!got) {
+            continue; /* timeout tick: re-check cancellation */
+        }
+        aipc::camera::Rs485RxEvent ev;
+        ev.set_data(frame.data.data(), frame.data.size());
+        ev.set_timestamp_ns(frame.timestamp_ns);
+        if (!writer->Write(ev)) {
+            break; /* client gone / stream broken */
+        }
+    }
+
+    const uint64_t dropped = sub->dropped();
+    if (dropped > 0) {
+        HAL_LOG_WARNING("[CameraControl] SubscribeRs485Rx: dropped %llu frames",
+                        static_cast<unsigned long long>(dropped));
+    }
+    HAL_LOG_INFO("[CameraControl] SubscribeRs485Rx: stream closed");
+    return grpc::Status::OK;
+    /* Scope exit, in reverse declaration order: `sub` detaches from the hub
+     * first, then release_on_exit drops the HAL subscription (the last stream
+     * out unsubscribes). */
 }
 
 grpc::Status CameraControlServiceImpl::GetCapabilities(
@@ -2116,6 +2295,15 @@ CameraControlServiceImpl::~CameraControlServiceImpl() {
      * jpeg_ (unique_ptr<JpegShotState>) needs the complete type. */
     std::lock_guard<std::mutex> lk(jpeg_mu_);
     jpeg_.reset();
+    /* Wake every SubscribeRs485Rx stream. Handlers release the HAL
+     * subscription themselves on exit, and the gRPC server has already
+     * joined them (see ~CameraDaemon), so nothing is normally held here.
+     * Do NOT call the HAL from this point on: the shared MCU context is
+     * destroyed before this object and the HAL unregister dereferences it. */
+    rs485_hub_.shutdown();
+    if (rs485_hal_sub_ && rs485_hal_sub_->held()) {
+        HAL_LOG_WARNING("[CameraControl] SubscribeRs485Rx: HAL subscription still held at shutdown");
+    }
 }
 
 // ---- App frame injection (PushFrame P0-P2) ------------------------------
