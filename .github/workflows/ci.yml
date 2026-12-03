@@ -41,6 +41,12 @@ jobs:
           echo "$HOME/go/bin" >> "$GITHUB_PATH"
       - name: Build native platform
         run: make build-native
+      - name: Verify committed core model artifacts
+        run: bash scripts/download_models.sh --verify-core --dest models
+      - name: Core model trust-chain regressions
+        run: bash tests/unit/test_download_models.sh
+      - name: Core model packaging regressions
+        run: bash tests/unit/test_pack_models.sh
       - name: Basic checks
         run: make test-basic
       - name: Postprocess schema drift check

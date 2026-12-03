@@ -1,0 +1,4 @@
+1e211318da0ef70885f5c94548f31416  detection/hailo_yolov8n_384_640.hef
+cbe215d93a3340486cd47aeaccd25f5c  detection/hailo_yolov8n_384_640.json
+a8384d45f5fe057673f0e76a2402133a  segmentation/linknet_mbv1_ss_dpm_256.hef
+0e3979fd59e602c438cb9700f642630b  detection/tiny_yolov4_license_plates.hef

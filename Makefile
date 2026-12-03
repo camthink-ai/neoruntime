@@ -57,6 +57,7 @@ AIPC_PRODUCT ?= ne503
 # camera-daemon fail-fasts on any other value, so validate here too.
 LENS_PRODUCT ?= af0832
 SKIP_STAGE_TARBALL ?= 0
+MODELS_REQUIRED ?= 1
 AIPC_NGINX_DIR ?= deploy/nginx
 AIPC_NGINX_RUNTIME_ENABLED ?= $(if $(filter hailo15,$(HAL_PLATFORM)),1,0)
 AIPC_NGINX_RUNTIME_REQUIRED ?= $(if $(filter hailo15,$(HAL_PLATFORM)),1,0)
@@ -286,6 +287,7 @@ docker-pack-release:
 		-e SDK_PATH="$(DOCKER_RELEASE_SDK_PATH)" \
 		-e HAILO_SDK_PATH="$(DOCKER_RELEASE_SDK_PATH)" \
 		-e BUILD_MCU_FW="$(BUILD_MCU_FW)" \
+		-e MODELS_REQUIRED="$(MODELS_REQUIRED)" \
 		-e AIPC_MACHINE="$(AIPC_MACHINE)" \
 		-e AIPC_PRODUCT="$(AIPC_PRODUCT)" \
 		-e AIPC_MIN_OS_VERSION="$(AIPC_MIN_OS_VERSION)" \
@@ -325,7 +327,7 @@ docker-pack-release:
 			corepack prepare "pnpm@$$DOCKER_RELEASE_PNPM_VERSION" --activate; \
 			pnpm -v; \
 			make pack-release SDK_PATH="$$SDK_PATH" HAILO_SDK_PATH="$$HAILO_SDK_PATH" \
-				VERSION="$(VERSION)" BUILD_MCU_FW="$$BUILD_MCU_FW" LENS_PRODUCT="$(LENS_PRODUCT)" \
+				VERSION="$(VERSION)" BUILD_MCU_FW="$$BUILD_MCU_FW" MODELS_REQUIRED="$$MODELS_REQUIRED" LENS_PRODUCT="$(LENS_PRODUCT)" \
 				AIPC_MACHINE="$$AIPC_MACHINE" AIPC_PRODUCT="$$AIPC_PRODUCT" \
 				AIPC_MIN_OS_VERSION="$$AIPC_MIN_OS_VERSION" AIPC_MAX_OS_VERSION="$$AIPC_MAX_OS_VERSION" \
 				AIPC_SUPPORTED_DATA_SCHEMAS="$$AIPC_SUPPORTED_DATA_SCHEMAS" \
@@ -419,7 +421,7 @@ _pack-stage:
 		echo "       Run 'make all' before packaging."; \
 		exit 1; \
 	fi
-	@for helper in scripts/aipc-install-current-root.sh scripts/aipc-compat-check.sh scripts/aipc-configure-platform-api-gateway.py systemd/aipc-platform.target; do \
+	@for helper in scripts/aipc-install-current-root.sh scripts/aipc-compat-check.sh scripts/aipc-configure-platform-api-gateway.py scripts/download_models.sh scripts/core-models.md5 systemd/aipc-platform.target; do \
 		if [ ! -f "$$helper" ]; then \
 			echo "ERROR: missing required release helper $$helper"; \
 			exit 1; \
@@ -429,7 +431,10 @@ _pack-stage:
 		echo "ERROR: LENS_PRODUCT must be af0832 or fg2009 (got '$(LENS_PRODUCT)')"; \
 		exit 1; \
 	fi
-	@rm -rf "$(STAGE_DIR)" "$(TARBALL)"
+	@if [ "$(MODELS_REQUIRED)" != "0" ]; then \
+		bash scripts/download_models.sh --verify-core --dest models; \
+	fi
+	@rm -rf "$(STAGE_DIR)" "$(TARBALL)" "$(TARBALL).sha256"
 	@mkdir -p "$(STAGE_DIR)/opt/aipc/bin" \
 		"$(STAGE_DIR)/opt/aipc/libexec" \
 		"$(STAGE_DIR)/opt/aipc/lib/hal" \
@@ -533,17 +538,14 @@ _pack-stage:
 	@mkdir -p "$(STAGE_DIR)/opt/aipc/docs" "$(STAGE_DIR)/opt/aipc/share/calibration"
 	@cp -f docs/deployment/baseboard-mcu-rtc-ota.md "$(STAGE_DIR)/opt/aipc/docs/baseboard-mcu-rtc-ota.md" 2>/dev/null || true
 	@cp -f configs/calibration/final_calibration.json "$(STAGE_DIR)/opt/aipc/share/calibration/final_calibration.json" 2>/dev/null && echo "  + imu calibration" || echo "  - imu calibration missing"
-	@cp -f scripts/download_models.sh "$(STAGE_DIR)/opt/aipc/bin/download_models.sh" 2>/dev/null && chmod +x "$(STAGE_DIR)/opt/aipc/bin/download_models.sh" || true
+	@install -m 0755 scripts/download_models.sh "$(STAGE_DIR)/opt/aipc/bin/download_models.sh"
+	@install -m 0644 scripts/core-models.md5 "$(STAGE_DIR)/opt/aipc/bin/core-models.md5"
 	@[ -d web/dist ] && cp -r web/dist/* "$(STAGE_DIR)/opt/aipc/web/" && echo "  + web console" || true
 	@cp -f platform/platform-api/swagger-ui/* "$(STAGE_DIR)/opt/aipc/swagger-ui/" 2>/dev/null || true
 	@cp -f docs/api/swagger.yaml "$(STAGE_DIR)/opt/aipc/etc/swagger.yaml" 2>/dev/null || true
-	@# Models: the four DPM-critical files are committed in-tree, so a bare
-	@# `make pack-release` — even offline — stages a DPM-complete bundle and
-	@# downloads nothing beyond them (--core re-verifies the committed copies
-	@# and skips). The optional showcase set is opt-in: run `make models`
-	@# beforehand and whatever it fetched into models/ is staged as-is.
-	@bash scripts/download_models.sh --core --dest models \
-		|| echo "  - core model check unavailable (offline?); staging committed models only"
+	@# Core models were verified before staging. Packaging never repairs or
+	@# downloads them, and checks the copied files again before creating a tarball.
+	@# Optional showcase models remain opt-in via `make models`.
 	@staged_models=0; \
 	for cat in detection classification segmentation keypoint clip depth ocr genai; do \
 		mkdir -p "$(STAGE_DIR)/opt/aipc/models/$$cat"; \
@@ -555,21 +557,11 @@ _pack-stage:
 		done; \
 	done; \
 	[ "$$staged_models" -eq 1 ] || echo "  - models/ source tree absent; device must run download_models.sh"
-	@# Release gate: the four DPM-critical files must be in the staged bundle.
-	@# They are committed in-tree, so this normally holds even offline; it only
-	@# trips when someone strips the tree (historical bundles shipped empty
-	@# model skeletons and devices had no trusted online source for linknet).
-	@# Set MODELS_REQUIRED=0 to intentionally build a slim bundle without them.
+	@# Verify the packaged script/manifest as well as all four copied core files.
+	@# MODELS_REQUIRED=0 remains an explicit opt-out for development slim bundles.
 	@if [ "$(MODELS_REQUIRED)" != "0" ]; then \
-		missing=0; \
-		for f in detection/hailo_yolov8n_384_640.hef detection/hailo_yolov8n_384_640.json \
-		         segmentation/linknet_mbv1_ss_dpm_256.hef detection/tiny_yolov4_license_plates.hef; do \
-			[ -f "$(STAGE_DIR)/opt/aipc/models/$$f" ] || { echo "  ! MISSING core model: $$f"; missing=1; }; \
-		done; \
-		if [ "$$missing" -eq 1 ]; then \
-			echo "ERROR: DPM-critical models absent from the bundle (run 'make models' or set MODELS_REQUIRED=0)" >&2; \
-			exit 1; \
-		fi; \
+		bash "$(STAGE_DIR)/opt/aipc/bin/download_models.sh" --verify-core \
+			--dest "$(STAGE_DIR)/opt/aipc/models"; \
 	fi
 	@printf '%s\n' \
 		"version=$(VERSION)" \
@@ -586,11 +578,13 @@ _pack-stage:
 		'  "supported_data_schema": [$(AIPC_SUPPORTED_DATA_SCHEMAS)],' \
 		'  "target_data_schema": $(AIPC_TARGET_DATA_SCHEMA)' \
 		'}' > "$(STAGE_DIR)/opt/aipc/app-manifest.json"
-	@if [ "$(SKIP_STAGE_TARBALL)" != "1" ]; then \
+	@set -e; if [ "$(SKIP_STAGE_TARBALL)" != "1" ]; then \
 		mkdir -p "$(RELEASE_DIR)"; \
 		tar czf "$(TARBALL)" -C "$(RELEASE_DIR)" "$(PKG_NAME)"; \
+		(cd "$(RELEASE_DIR)" && sha256sum "$(notdir $(TARBALL))" > "$(notdir $(TARBALL)).sha256"); \
 		echo "=== Release Package Ready ==="; \
 		echo "  File: $(TARBALL)"; \
+		echo "  SHA256: $(TARBALL).sha256"; \
 		echo "  Size: $$(du -h "$(TARBALL)" | cut -f1)"; \
 	fi
 
@@ -614,8 +608,10 @@ _pack-internal: _pack-stage
 	fi
 	@mkdir -p "$(RELEASE_DIR)"
 	tar czf "$(TARBALL)" -C "$(RELEASE_DIR)" "$(PKG_NAME)"
+	@cd "$(RELEASE_DIR)" && sha256sum "$(notdir $(TARBALL))" > "$(notdir $(TARBALL)).sha256"
 	@echo "=== Release Package Ready ==="
 	@echo "  File: $(TARBALL)"
+	@echo "  SHA256: $(TARBALL).sha256"
 	@echo "  Size: $$(du -h "$(TARBALL)" | cut -f1)"
 
 test: test-unit
