@@ -175,7 +175,12 @@ export default function TemplateCard({
   const isInstalled = app.state !== undefined;
   const isStarting = pendingActions.has(`start-${appId}`)
     || pendingActions.has(`restart-${appId}`);
-  const { data: startProgress } = useAppStartProgress(appId, isStarting);
+  // A start publishes its progress through useStartApp. Only the
+  // synchronous restart needs the task polled here.
+  const { data: startProgress } = useAppStartProgress(
+    appId,
+    pendingActions.has(`restart-${appId}`)
+  );
   const shouldFetchStats =    isRunning && !pendingActions.has(`uninstall-${appId}`);
   const { data: statsData } = useAppStats(shouldFetchStats ? appId : '');
 

@@ -7,7 +7,7 @@ export const appsApi = {
   list: () => request.get('/api/v1/apps', { silent: true } as any),
 
   // 获取应用详情
-  get: (appId: string) => request.get(`/api/v1/apps/${appId}`),
+  get: (appId: string, options?: { silent?: boolean }) => request.get(`/api/v1/apps/${appId}`, options),
 
   // 获取应用统计（静默请求，失败不显示错误提示）
   getStats: (appId: string) => request.get(`/api/v1/apps/${appId}/stats`, { silent: true } as any),
