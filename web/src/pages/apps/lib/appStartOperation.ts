@@ -10,29 +10,16 @@ export const START_PROGRESS_POLL_MS = 250;
 export const START_STATE_POLL_MS = 1000;
 
 /**
- * How long an unchanged result of an earlier start is left alone before it
- * is taken as this start's outcome.
- */
-export const START_STALE_GRACE_MS = 10_000;
-
-/**
- * The backend bounds one start at 10.5 minutes (image recovery budget plus
- * slack). Waiting longer lets its own verdict arrive first.
+ * The UI polling budget allows queued starts and image recovery to publish
+ * their result before the operation is reported as timed out.
  */
 export const START_TIMEOUT_MS = 11 * 60_000;
 
 const TERMINAL_PHASES: ReadonlySet<string> = new Set(['complete', 'error']);
 
-const NOT_RUNNING_MESSAGE = 'The start was reported complete, but the application is not running';
-const NOT_REPORTED_MESSAGE = 'The backend reported no start progress for this application';
-
 export type AppStartFailure =
   /** The start task reported an error. */
   | 'error'
-  /** The task completed, but the application is not running. */
-  | 'not_running'
-  /** The backend never published a start task. */
-  | 'not_reported'
   /** The start did not finish within the time budget. */
   | 'timeout';
 
@@ -57,7 +44,6 @@ export interface AppStartOperationOptions {
   onProgress?: (progress: InstallProgress) => void;
   pollMs?: number;
   statePollMs?: number;
-  staleGraceMs?: number;
   timeoutMs?: number;
   sleep?: (ms: number) => Promise<void>;
   now?: () => number;
@@ -67,8 +53,6 @@ export interface AppStartOperationOptions {
 interface StartWatch {
   /** Set once the task differed from the snapshot taken before the request. */
   sawChange: boolean;
-  /** A task has actually been read since the request, even if still stale. */
-  sawProgress: boolean;
   appState: string | undefined;
   checkedStateAt: number;
 }
@@ -115,15 +99,14 @@ function sleepReal(ms: number): Promise<void> {
 interface EarlierResultRules {
   fetchState: AppStartOperationOptions['fetchState'];
   statePollMs: number;
-  staleGraceMs: number;
 }
 
 /**
  * Judges a result that is identical to the one recorded before the request.
  *
- * It is this start's outcome once the application is running, or once the
- * grace period has passed. Returns false while it could still be the earlier
- * result, and throws once the grace period turns it into a failure.
+ * An unchanged completion can be accepted once the application is running.
+ * Missing progress and unchanged failures can still belong to a queued
+ * start, so they must wait for a new result or the full operation deadline.
  */
 async function acceptEarlierResult(
   progress: InstallProgress,
@@ -137,13 +120,8 @@ async function acceptEarlierResult(
       watch.checkedStateAt = elapsed;
     }
     if (watch.appState === 'running') return true;
-    // A failed state read cannot establish that the application stopped.
-    if (watch.appState === undefined) return false;
   }
-  if (elapsed < rules.staleGraceMs) return false;
-  throw progress.phase === 'error'
-    ? startFailure(progress)
-    : new AppStartError('not_running', NOT_RUNNING_MESSAGE);
+  return false;
 }
 
 /**
@@ -152,16 +130,16 @@ async function acceptEarlierResult(
  * The start request returns as soon as the start is accepted. The work
  * continues in the backend and reports through the `start-<app-id>` task.
  * This resolves when that task completes, and rejects with an
- * `AppStartError` when it fails, is never reported, or does not finish in
- * time.
+ * `AppStartError` when it fails or does not finish in time.
  *
  * The task ID is fixed per application, so right after the request it still
  * holds the result of the previous start. A result counts as this start's
  * once the task differs from the snapshot read before the request, or, for
- * an unchanged "complete", once the application is running. An unchanged
- * result is taken as this start's outcome after `staleGraceMs`. If the
- * initial read fails, a terminal result needs the same checks: it may
- * still belong to an earlier start.
+ * an unchanged "complete", once the application is running. A start may
+ * wait behind another application operation before publishing its task.
+ * Missing or stale progress therefore remains pending until the full
+ * deadline. If the initial read fails, a terminal result needs the same
+ * checks: it may still belong to an earlier start.
  */
 export async function runAppStart(
   options: AppStartOperationOptions
@@ -169,7 +147,6 @@ export async function runAppStart(
   const { send, fetchProgress, fetchState, onProgress } = options;
   const pollMs = options.pollMs ?? START_PROGRESS_POLL_MS;
   const statePollMs = options.statePollMs ?? START_STATE_POLL_MS;
-  const staleGraceMs = options.staleGraceMs ?? START_STALE_GRACE_MS;
   const timeoutMs = options.timeoutMs ?? START_TIMEOUT_MS;
   const sleep = options.sleep ?? sleepReal;
   const now = options.now ?? Date.now;
@@ -182,7 +159,6 @@ export async function runAppStart(
   const watch: StartWatch = {
     sawChange: earlier !== undefined
       && (earlier === null || !isTerminalStartPhase(earlier.phase)),
-    sawProgress: false,
     appState: undefined,
     // Counted from the request like `elapsed`, so the first check is not
     // postponed.
@@ -200,7 +176,6 @@ export async function runAppStart(
     }
 
     const progress = await readSafely(fetchProgress, undefined);
-    if (progress) watch.sawProgress = true;
 
     if (progress && isTerminalStartPhase(progress.phase)) {
       const earlierResult = !watch.sawChange
@@ -215,14 +190,11 @@ export async function runAppStart(
       const accepted = await acceptEarlierResult(progress, elapsed, watch, {
         fetchState,
         statePollMs,
-        staleGraceMs,
       });
       if (accepted) return progress;
     } else if (progress) {
       watch.sawChange = true;
       onProgress?.(progress);
-    } else if (progress === null && !watch.sawProgress && elapsed >= staleGraceMs) {
-      throw new AppStartError('not_reported', NOT_REPORTED_MESSAGE);
     }
 
     await sleep(pollMs);
