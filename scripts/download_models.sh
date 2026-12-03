@@ -10,37 +10,52 @@
 #                                         # with the firmware medialib, not here)
 #   bash download_models.sh --dest DIR    # Target dir (default: /data/aipc-data/models
 #                                         # on devices, <repo>/models elsewhere)
+#   bash download_models.sh --verify-core # Read-only core validation; no repair or scan
+#   bash download_models.sh --no-scan     # Disable optional-model API registration
 #
 # Works with either curl or wget — production images ship busybox wget only,
 # so every download goes through fetch(), which adapts to whichever is present.
 #
-# Every downloaded file is verified: non-empty AND starts with the HEF magic
-# (\x01HEF) so an HTML error page or a truncated transfer can never be left
-# behind as a .hef (a bogus file at a DPM path disarms that mask channel
-# silently — the 2026-08 field incident).
+# All four core files, including existing copies, must match core-models.md5
+# beside this script and pass HEF magic / JSON syntax validation. Core writes
+# use a same-directory temporary file and atomic rename after verification.
+# Wrong existing core files are quarantined, never accepted on existence.
+# Optional models retain their legacy existence check and download magic check;
+# their build identity and full HEF validity are not verified by this script.
+# --verify-core never writes, downloads, probes transports, or calls the API.
+# --core never scans the API and needs no curl/wget when local files suffice.
 
 set -uo pipefail
 
-SELF_DIR="$(cd "$(dirname "$0")" && pwd)"
+# Device executables may be exposed through /usr/bin symlinks. Resolve the
+# script itself so its trusted manifest stays beside the installed real file.
+SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")" || exit 2
+SELF_DIR="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)"
 SCRIPT_ROOT="$(dirname "$SELF_DIR")"
 
 # Parse arguments
 WITH_GENAI=false
 CORE_ONLY=false
+VERIFY_CORE=false
+NO_SCAN=false
 DEST_ARG=""
-shift_next=0
-for arg in "$@"; do
-    case "$arg" in
+while [[ $# -gt 0 ]]; do
+    case "$1" in
         --with-genai) WITH_GENAI=true ;;
         --skip-genai) WITH_GENAI=false ;; # legacy no-op (genai is opt-in now)
         --core) CORE_ONLY=true ;;
-        --dest) shift_next=1 ;;
-        *)
-            if [[ "$shift_next" == "1" ]]; then
-                DEST_ARG="$arg"; shift_next=0
+        --verify-core) VERIFY_CORE=true ;;
+        --no-scan) NO_SCAN=true ;;
+        --dest)
+            if [[ $# -lt 2 || -z "$2" || "$2" == --* ]]; then
+                echo "ERROR: --dest requires a directory" >&2
+                exit 2
             fi
+            DEST_ARG="$2"; shift
             ;;
+        *) echo "ERROR: unknown argument: $1" >&2; exit 2 ;;
     esac
+    shift
 done
 
 # Default destination: the device model store that camera-daemon DPM hardcodes
@@ -60,15 +75,21 @@ S3_BASE="https://hailo-model-zoo.s3.eu-west-2.amazonaws.com"
 GENAI_BASE="https://dev-public.hailo.ai/v5.3.0/blob"
 LOCAL_LINKNET="/home/root/apps/dynamic_privacy_mask/resources/linknet_mbv1_ss_dpm_256.hef"
 
-# Tool detection: prefer curl when it actually runs (a broken stub must not
-# win), otherwise fall back to (busybox) wget.
+# Only detect network tools when a transfer or optional scan is needed.
 CURL=""
-if command -v curl >/dev/null 2>&1 && curl --version >/dev/null 2>&1; then
-    CURL="$(command -v curl)"
-elif ! command -v wget >/dev/null 2>&1; then
-    echo "ERROR: neither curl nor wget is available." >&2
-    exit 2
-fi
+TRANSPORT_CHECKED=false
+ensure_transport() {
+    if ! $TRANSPORT_CHECKED; then
+        TRANSPORT_CHECKED=true
+        if command -v curl >/dev/null 2>&1 && curl --version >/dev/null 2>&1; then
+            CURL="$(command -v curl)"
+        fi
+    fi
+    [[ -n "$CURL" ]] || command -v wget >/dev/null 2>&1 || {
+        echo "  neither curl nor wget is available for download" >&2
+        return 1
+    }
+}
 
 OK=0
 FAIL=0
@@ -83,23 +104,217 @@ verify_hef() {
     LC_ALL=C head -c 4 "$f" | grep -q $'^\x01HEF'
 }
 
-# verify_linknet <file>: HEF magic AND the factory preload build digest.
-# The public zoo v5.2.0 build is a different compile that loads fine but
-# silently breaks the person channel, so for the DPM-critical linknet a
-# magic check alone proves nothing — pin the factory build. Update this
-# digest together with the factory preload manifest when the model is
-# ever re-released.
-# Env-overridable so the unit test can pin a fixture digest.
-LINKNET_MD5="${LINKNET_MD5:-a8384d45f5fe057673f0e76a2402133a}"
-verify_linknet() {
-    local f="$1"
-    verify_hef "$f" || return 1
-    [[ "$(md5sum "$f" 2>/dev/null | cut -d' ' -f1)" == "$LINKNET_MD5" ]]
+CORE_PATHS=(
+    detection/hailo_yolov8n_384_640.hef
+    detection/hailo_yolov8n_384_640.json
+    segmentation/linknet_mbv1_ss_dpm_256.hef
+    detection/tiny_yolov4_license_plates.hef
+)
+CORE_MD5=()
+
+# The script-local manifest is the only digest authority. No environment
+# override is accepted; tests use a copied script with a fixture manifest.
+load_core_manifest() {
+    local manifest="$SELF_DIR/core-models.md5" line digest rel idx found
+    local pattern='^([0-9a-fA-F]{32})  ([^[:space:]]+)$'
+    [[ -s "$manifest" ]] || {
+        echo "ERROR: invalid core manifest: missing or empty $manifest" >&2
+        return 1
+    }
+    command -v md5sum >/dev/null 2>&1 || {
+        echo "ERROR: md5sum is required for core verification" >&2
+        return 1
+    }
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ ! "$line" =~ $pattern ]]; then
+            echo "ERROR: invalid core manifest: expected MD5 and relative path" >&2
+            return 1
+        fi
+        digest="${BASH_REMATCH[1],,}"; rel="${BASH_REMATCH[2]}"
+        found=false
+        for idx in "${!CORE_PATHS[@]}"; do
+            [[ "$rel" == "${CORE_PATHS[$idx]}" ]] || continue
+            if [[ -n "${CORE_MD5[$idx]:-}" ]]; then
+                echo "ERROR: invalid core manifest: duplicate $rel" >&2
+                return 1
+            fi
+            CORE_MD5[$idx]="$digest"
+            found=true
+            break
+        done
+        if ! $found; then
+            echo "ERROR: invalid core manifest: unexpected path $rel" >&2
+            return 1
+        fi
+    done < "$manifest"
+    for idx in "${!CORE_PATHS[@]}"; do
+        [[ -n "${CORE_MD5[$idx]:-}" ]] || {
+            echo "ERROR: invalid core manifest: missing ${CORE_PATHS[$idx]}" >&2
+            return 1
+        }
+    done
+}
+
+verify_core_file() {
+    local rel="$1" file="$2" idx actual
+    [[ -f "$file" && -s "$file" ]] || {
+        echo "  missing or empty core file: $rel" >&2
+        return 1
+    }
+    case "$rel" in
+        *.hef)
+            verify_hef "$file" || {
+                echo "  invalid HEF: $rel" >&2; return 1
+            }
+            ;;
+        *.json)
+            if command -v python3 >/dev/null 2>&1; then
+                python3 -c 'import json,sys; value=json.load(open(sys.argv[1], encoding="utf-8")); sys.exit(0 if isinstance(value, dict) else 1)' "$file" 2>/dev/null || {
+                    echo "  invalid JSON: $rel" >&2; return 1
+                }
+            elif command -v jq >/dev/null 2>&1; then
+                jq -e 'type == "object"' "$file" >/dev/null 2>&1 || {
+                    echo "  invalid JSON: $rel" >&2; return 1
+                }
+            else
+                echo "  JSON validation requires python3 or jq: $rel" >&2
+                return 1
+            fi
+            ;;
+    esac
+    actual="$(md5sum "$file" 2>/dev/null)" || return 1
+    actual="${actual%% *}"
+    for idx in "${!CORE_PATHS[@]}"; do
+        [[ "$rel" == "${CORE_PATHS[$idx]}" ]] || continue
+        [[ "$actual" == "${CORE_MD5[$idx]}" ]] && return 0
+        echo "  MD5 mismatch: $rel" >&2
+        return 1
+    done
+    return 1
+}
+
+verify_all_core() {
+    local rel
+    for rel in "${CORE_PATHS[@]}"; do
+        if verify_core_file "$rel" "$MODEL_BASE/$rel"; then
+            echo "  OK core: $rel"
+            inc OK
+        else
+            echo "  FAIL core: $rel" >&2
+            inc FAIL
+        fi
+    done
+    echo "Summary: OK=$OK  FAIL=$FAIL  SKIP=$SKIP"
+    (( FAIL == 0 ))
+}
+
+load_core_manifest || exit 2
+if $VERIFY_CORE; then
+    verify_all_core
+    exit $?
+fi
+
+TEMP_FILES=()
+cleanup() {
+    local file
+    for file in "${TEMP_FILES[@]}"; do rm -f "$file"; done
+}
+trap cleanup EXIT
+
+# Publish a core source only after both format and pinned digest validation.
+# Downloads and local copies never write directly to the authoritative path.
+install_core_source() {
+    local rel="$1" source="$2" kind="${3:-local}" dest="$MODEL_BASE/$1" tmp
+    tmp="$(mktemp "$dest.tmp.XXXXXX")" || return 1
+    TEMP_FILES+=("$tmp")
+    if [[ "$kind" == url ]]; then
+        fetch "$tmp" "$source" || { rm -f "$tmp"; return 1; }
+    elif [[ "$kind" == json ]]; then
+        if ! cat > "$tmp" <<'EOF'
+{
+    "iou_threshold": 0.9,
+    "detection_threshold": 0.38,
+    "output_activation": "none",
+    "label_offset": 1,
+    "max_boxes": 10000,
+    "labels": ["unlabeled", "person", "vehicle", "face", "license_plate"]
+}
+EOF
+        then
+            rm -f "$tmp"
+            return 1
+        fi
+    else
+        cp "$source" "$tmp" || { rm -f "$tmp"; return 1; }
+    fi
+    if ! verify_core_file "$rel" "$tmp"; then
+        echo "  rejected core source: $source" >&2
+        rm -f "$tmp"
+        return 1
+    fi
+    chmod 0644 "$tmp" && mv -f "$tmp" "$dest" || { rm -f "$tmp"; return 1; }
+    echo "  OK (verified core from $source)"
+    inc OK
+}
+
+core_model() {
+    local rel="$1" dest="$MODEL_BASE/$1" bundled="$SCRIPT_ROOT/models/$1" source
+    shift
+    if [[ -e "$dest" || -L "$dest" ]]; then
+        if verify_core_file "$rel" "$dest"; then
+            echo "  SKIP (verified core): $rel"
+            inc SKIP
+            return 0
+        fi
+        echo "  quarantining unverified core file: $dest.unverified-bak"
+        if [[ -d "$dest.unverified-bak" ]] || ! mv -f "$dest" "$dest.unverified-bak"; then
+            echo "  FAIL (could not quarantine $rel)" >&2
+            inc FAIL
+            return 1
+        fi
+    fi
+    if ! mkdir -p "$(dirname "$dest")"; then
+        echo "  FAIL (could not create core model directory): $rel" >&2
+        inc FAIL
+        return 1
+    fi
+    if [[ -f "$bundled" ]] && install_core_source "$rel" "$bundled"; then
+        return 0
+    fi
+    if [[ "$rel" == segmentation/linknet_mbv1_ss_dpm_256.hef ]]; then
+        if [[ -f "$LOCAL_LINKNET" ]] && install_core_source "$rel" "$LOCAL_LINKNET"; then
+            return 0
+        fi
+        if [[ -n "${LINKNET_SRC:-}" ]]; then
+            case "$LINKNET_SRC" in
+                http://*|https://*)
+                    install_core_source "$rel" "$LINKNET_SRC" url && return 0
+                    ;;
+                *)
+                    if [[ -f "$LINKNET_SRC" ]]; then
+                        install_core_source "$rel" "$LINKNET_SRC" && return 0
+                    else
+                        echo "  local source not found: $LINKNET_SRC" >&2
+                    fi
+                    ;;
+            esac
+        fi
+    elif [[ "$rel" == *.json ]]; then
+        install_core_source "$rel" 'built-in label map' json && return 0
+    else
+        for source in "$@"; do
+            install_core_source "$rel" "$source" url && return 0
+        done
+    fi
+    echo "  FAIL (no trusted source delivered core file): $rel" >&2
+    inc FAIL
+    return 1
 }
 
 # fetch <dest> <url>: transport-agnostic single download with stall abort.
 fetch() {
     local dest="$1" url="$2"
+    ensure_transport || return 1
     if [[ -n "$CURL" ]]; then
         "$CURL" --fail --location --silent --show-error \
             --speed-time 60 --speed-limit 1024 \
@@ -161,30 +376,6 @@ download_multi() {
     inc FAIL
 }
 
-# Copy a file from a local path. Returns 1 (without counting FAIL) when the
-# source is absent — the caller decides whether that is fatal or whether it
-# falls back to another source.
-copy_local() {
-    local src="$1"
-    local dest="$2"
-
-    if [[ -f "$dest" ]]; then
-        echo "  SKIP (exists)"
-        inc SKIP
-        return 0
-    fi
-
-    if [[ -f "$src" ]]; then
-        cp "$src" "$dest"
-        echo "  OK (copied from $src)"
-        inc OK
-        return 0
-    fi
-
-    echo "  local source not found: $src"
-    return 1
-}
-
 # item <title> — gate an entry in --core mode: DPM-critical entries call
 # `item x --core`; everything else passes no flag and is skipped with --core.
 item() {
@@ -205,7 +396,7 @@ echo " NeoRuntime Built-in Model Download"
 echo "============================================"
 echo " Mode: $(${CORE_ONLY} && echo 'core (DPM-critical only)' || echo 'full preload set')"
 echo " Destination: $MODEL_BASE"
-echo " Transport: $([[ -n "$CURL" ]] && echo curl || echo wget)"
+echo " Transport: detected only when a download is needed"
 echo ""
 
 # Create directories
@@ -252,7 +443,7 @@ fi
 # NOT the coco-80 zoo build — a coco HEF at this path loads fine but its labels
 # never match keep_labels, silently disarming the mask (2026-08 field incident).
 if item "[7/13] hailo_yolov8n_384_640 (detection, 4-class person/vehicle/face)" --core; then
-    download_multi "$MODEL_BASE/detection/hailo_yolov8n_384_640.hef" \
+    core_model detection/hailo_yolov8n_384_640.hef \
         "$S3_BASE/ModelZoo/Compiled/v5.3.0/hailo15h/hailo_yolov8n_384_640_nv12.hef" \
         "$S3_BASE/ModelZoo/Compiled/v5.3.0/hailo15h/hailo_yolov8n_384_640.hef" \
         "$S3_BASE/ModelZoo/Compiled/v5.3.0/hailo15h/hailo_yolov8n.hef"
@@ -265,23 +456,7 @@ fi
 # is the authoritative 4-class label map (verbatim from the known-working shared
 # configs/yolov8.json that model-showcase filters label=="face" against).
 if item "[7b/13] hailo_yolov8n_384_640 postproc JSON (DPM label map)" --core; then
-    if [[ -f "$MODEL_BASE/detection/hailo_yolov8n_384_640.json" ]]; then
-        echo "  SKIP (exists)"
-        inc SKIP
-    else
-        cat > "$MODEL_BASE/detection/hailo_yolov8n_384_640.json" <<'EOF'
-{
-    "iou_threshold": 0.9,
-    "detection_threshold": 0.38,
-    "output_activation": "none",
-    "label_offset": 1,
-    "max_boxes": 10000,
-    "labels": ["unlabeled", "person", "vehicle", "face", "license_plate"]
-}
-EOF
-        echo "  OK (generated)"
-        inc OK
-    fi
+    core_model detection/hailo_yolov8n_384_640.json
 fi
 
 if item "[8/13] yolov5m_vehicles (detection)"; then
@@ -293,7 +468,7 @@ fi
 # CORE: plate detector for the license_plate mask channel (grid output, no
 # JSON needed — DPM decodes the raw tensors itself).
 if item "[9/13] tiny_yolov4_license_plates (detection)" --core; then
-    download_multi "$MODEL_BASE/detection/tiny_yolov4_license_plates.hef" \
+    core_model detection/tiny_yolov4_license_plates.hef \
         "$S3_BASE/ModelZoo/Compiled/v5.2.0/hailo15h/tiny_yolov4_license_plates.hef" \
         "$S3_BASE/HailoNets/LPR/lp_detector/tiny_yolov4_license_plates/hailo15h/2025-09-17/tiny_yolov4_license_plates.hef"
 fi
@@ -312,77 +487,11 @@ fi
 
 # --- Tier 3: Special handling ---
 
-# CORE: person silhouette segmentation. VERIFIED MISMATCH WARNING: the public
-# zoo v5.2.0 build (md5 c4ae8b58…) is a DIFFERENT compile than the factory
-# preload build (a8384d45… measured on a running device) — a swapped build at
-# this path loads fine but silently breaks the person channel (the 2026-08
-# incident pattern), so the zoo is NOT a trusted source here. Accept only:
-#   1. the copy bundled with the legacy DPM reference app, or
-#   2. an operator-provided source via LINKNET_SRC (file path or URL), e.g.
-#      copied from another factory device.
+# CORE: person silhouette segmentation. The public zoo build is a different
+# compile that silently breaks DPM. Use the verified bundle, legacy DPM app,
+# or LINKNET_SRC (file/URL); every source must match core-models.md5.
 if item "[12/13] linknet_mbv1_ss_dpm_256 (segmentation)" --core; then
-    LINKNET_DEST="$MODEL_BASE/segmentation/linknet_mbv1_ss_dpm_256.hef"
-    # Revalidate a file that is already in place: a device that ran the old
-    # downloader may carry the zoo build at this exact path, and "exists" is
-    # not proof of trust — quarantine anything that fails the factory digest
-    # before looking for a trusted source.
-    if [[ -f "$LINKNET_DEST" ]] && ! verify_linknet "$LINKNET_DEST"; then
-        echo "  existing file is NOT the factory build (md5 mismatch) — moving it aside"
-        mv -f "$LINKNET_DEST" "$LINKNET_DEST.unverified-bak"
-    fi
-    linknet_got=false
-    if [[ -f "$LINKNET_DEST" ]]; then
-        echo "  SKIP (exists, factory build verified)"
-        inc SKIP
-        linknet_got=true
-    elif [[ -f "$LOCAL_LINKNET" ]]; then
-        cp "$LOCAL_LINKNET" "$LINKNET_DEST"
-        if verify_linknet "$LINKNET_DEST"; then
-            echo "  OK (copied from legacy DPM app, factory build verified)"
-            inc OK
-            linknet_got=true
-        else
-            rm -f "$LINKNET_DEST"
-            echo "  legacy-app copy failed factory-build verification"
-        fi
-    fi
-    if ! $linknet_got && [[ -n "${LINKNET_SRC:-}" ]]; then
-        case "$LINKNET_SRC" in
-            http://*|https://*)
-                echo "  downloading operator-provided $LINKNET_SRC ..."
-                download "$LINKNET_DEST" "$LINKNET_SRC"
-                if [[ -f "$LINKNET_DEST" ]] && verify_linknet "$LINKNET_DEST"; then
-                    linknet_got=true
-                fi
-                ;;
-            *)
-                if [[ -f "$LINKNET_SRC" ]]; then
-                    echo "  copying operator-provided $LINKNET_SRC ..."
-                    cp "$LINKNET_SRC" "$LINKNET_DEST"
-                    if verify_linknet "$LINKNET_DEST"; then
-                        echo "  OK (operator-provided source, factory build verified)"
-                        inc OK
-                        linknet_got=true
-                    fi
-                else
-                    echo "  local source not found: $LINKNET_SRC"
-                fi
-                ;;
-        esac
-        if ! $linknet_got && [[ -f "$LINKNET_DEST" ]]; then
-            # A source produced a file that failed the factory digest.
-            rm -f "$LINKNET_DEST"
-            echo "  FAIL (source did not pass factory-build verification)"
-        fi
-    fi
-    if ! $linknet_got && [[ ! -f "$LINKNET_DEST" ]]; then
-        echo "  FAIL (no trusted source delivered the factory build)"
-        echo "  The public model zoo build is NOT the factory build (md5 mismatch"
-        echo "  verified on-device) and would silently break the person channel."
-        echo "  Provide the factory file: LINKNET_SRC=/path/or/url bash $0 --core"
-        echo "  (e.g. scp it from a factory device) and re-run."
-        inc FAIL
-    fi
+    core_model segmentation/linknet_mbv1_ss_dpm_256.hef
 fi
 
 if item "[13/13] Qwen3-VL-2B-Instruct (genai, ~3GB)"; then
@@ -402,26 +511,9 @@ echo "============================================"
 echo " Summary: OK=$OK  FAIL=$FAIL  SKIP=$SKIP"
 echo "============================================"
 
-# Name the DPM-critical files that are still missing: camera-daemon hardcodes
-# these exact paths, and any one of them being absent silently disarms that AI
-# privacy-mask channel on the device (armed toggle, no mask).
-dpm_missing=""
-for f in detection/hailo_yolov8n_384_640.hef \
-         detection/hailo_yolov8n_384_640.json \
-         segmentation/linknet_mbv1_ss_dpm_256.hef \
-         detection/tiny_yolov4_license_plates.hef; do
-    [[ -f "$MODEL_BASE/$f" ]] || dpm_missing="${dpm_missing}  - MISSING: $f"$'\n'
-done
-if [[ -n "$dpm_missing" ]]; then
-    echo ""
-    echo "WARNING: AI privacy mask (DPM) will NOT fully work on this device:"
-    printf '%s' "$dpm_missing"
-fi
-
 if [[ $FAIL -gt 0 ]]; then
     echo ""
-    echo "Some models failed to download."
-    echo "Check network connectivity and retry."
+    echo "Some models failed verification or installation; DPM requires all four trusted core files."
     exit 1
 fi
 
@@ -430,6 +522,10 @@ echo "Model files:"
 find "$MODEL_BASE" -name "*.hef" -exec ls -lh {} \; 2>/dev/null | sort
 find "$MODEL_BASE" -name "*.json" -exec ls -lh {} \; 2>/dev/null | sort
 
+if $CORE_ONLY || $NO_SCAN; then
+    exit 0
+fi
+
 # --- Auto-register new models via scan API ---
 # POST via curl when available; busybox wget cannot POST, so fall back to the
 # on-device python3. Both are best-effort: a miss just means the operator
@@ -437,6 +533,7 @@ find "$MODEL_BASE" -name "*.json" -exec ls -lh {} \; 2>/dev/null | sort
 echo ""
 SCAN_URL="http://localhost:8080/api/v1/ai/models/scan"
 SCAN_RESULT=""
+ensure_transport >/dev/null 2>&1 || true
 if [[ -n "$CURL" ]]; then
     SCAN_RESULT=$("$CURL" -s -X POST "$SCAN_URL" -H "Authorization: Bearer "${AIPC_TOKEN_KEY:-}"" 2>/dev/null || true)
 elif command -v python3 >/dev/null 2>&1; then

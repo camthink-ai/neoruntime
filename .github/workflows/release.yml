@@ -51,12 +51,22 @@ jobs:
       - name: Build release package in Docker
         env:
           EVENT_NAME: ${{ github.event_name }}
+          VERSION_INPUT: ${{ github.event_name == 'workflow_dispatch' && inputs.version || '' }}
           BUILD_MCU_FW_INPUT: ${{ inputs.build_mcu_fw }}
           AIPC_MIN_OS_VERSION_INPUT: ${{ inputs.min_os_version }}
           AIPC_MAX_OS_VERSION_INPUT: ${{ inputs.max_os_version }}
         run: |
-          VERSION_INPUT="${{ github.event_name == 'workflow_dispatch' && inputs.version || '' }}"
           VERSION="${VERSION_INPUT:-${GITHUB_REF_NAME}}"
+          VERSION="${VERSION##*/}"
+          if [[ ! "$VERSION" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]]; then
+            echo "ERROR: version must be a single filename component."
+            exit 1
+          fi
+          # Preserve VERSION exactly in the package path (including an optional
+          # leading v); normalize only the artifact's display name.
+          printf 'FIRMWARE_VERSION=v%s\n' "${VERSION#v}" >> "$GITHUB_ENV"
+          printf 'FIRMWARE_PACKAGE=build/release/neoruntime-hailo15-%s.tar.gz\n' "$VERSION" >> "$GITHUB_ENV"
+          printf 'FIRMWARE_CHECKSUM=build/release/neoruntime-hailo15-%s.tar.gz.sha256\n' "$VERSION" >> "$GITHUB_ENV"
           AIPC_MIN_OS_VERSION="${AIPC_MIN_OS_VERSION_INPUT:-1.13.0}"
           AIPC_MAX_OS_VERSION="${AIPC_MAX_OS_VERSION_INPUT:-1.13.0}"
           # Firmware is linked against medialib 1.13 and cannot load on an
@@ -79,31 +89,35 @@ jobs:
             DOCKER_RELEASE_SDK_HOST_DIR="$DOCKER_RELEASE_SDK_HOST_DIR" \
             VERSION="$VERSION" \
             BUILD_MCU_FW="$BUILD_MCU_FW" \
+            MODELS_REQUIRED=1 \
             AIPC_MIN_OS_VERSION="$AIPC_MIN_OS_VERSION" \
             AIPC_MAX_OS_VERSION="$AIPC_MAX_OS_VERSION"
 
-      - name: Resolve artifact version
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          VERSION_INPUT: ${{ inputs.version }}
+      - name: Verify firmware package and checksum
         run: |
-          RAW="${VERSION_INPUT:-${GITHUB_REF_NAME}}"
-          RAW="${RAW##*/}"   # release/v1.1.0 -> v1.1.0 (artifact names must not contain '/')
-          RAW="${RAW#v}"     # normalize to exactly one leading 'v'
-          echo "FIRMWARE_VERSION=v${RAW}" >> "$GITHUB_ENV"
+          test -s "$FIRMWARE_PACKAGE"
+          test -s "$FIRMWARE_CHECKSUM"
+          cd "$(dirname "$FIRMWARE_PACKAGE")"
+          sha256sum --check "$(basename "$FIRMWARE_CHECKSUM")"
 
       - name: Upload firmware package
         uses: actions/upload-artifact@v4
         with:
           name: neoruntime-hailo-firmware-${{ env.FIRMWARE_VERSION }}
-          path: build/release/neoruntime-hailo15-*.tar.gz
+          if-no-files-found: error
+          path: |
+            ${{ env.FIRMWARE_PACKAGE }}
+            ${{ env.FIRMWARE_CHECKSUM }}
 
       - name: Publish GitHub release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
-          files: build/release/neoruntime-hailo15-*.tar.gz
+          fail_on_unmatched_files: true
+          files: |
+            ${{ env.FIRMWARE_PACKAGE }}
+            ${{ env.FIRMWARE_CHECKSUM }}
 
   ct-disc-tools:
     name: Build ct-disc CLI + GUI tools
