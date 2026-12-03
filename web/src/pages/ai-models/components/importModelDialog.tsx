@@ -66,6 +66,8 @@ interface UpdateTargetModel {
    *  in update mode, where no re-parse happens. */
   input_width?: number;
   input_height?: number;
+  estimated_tops?: number;
+  estimated_memory?: number;
   config?: Record<string, unknown>;
   [key: string]: unknown;
 }
@@ -469,6 +471,11 @@ export default function ImportModelDialog({
                 ...(parseResult.input_height != null && {
                   input_height: parseResult.input_height,
                 }),
+                // The estimates belong to the replaced file: when the new
+                // package carries none, an explicit 0 clears the previous
+                // file's values instead of silently keeping them.
+                estimated_tops: parseResult.estimated_tops ?? 0,
+                estimated_memory: parseResult.estimated_memory ?? 0,
               }
             : {}),
         },
@@ -535,6 +542,12 @@ export default function ImportModelDialog({
         }),
         ...(parseResult.input_height != null && {
           input_height: parseResult.input_height,
+        }),
+        ...(parseResult.estimated_tops != null && {
+          estimated_tops: parseResult.estimated_tops,
+        }),
+        ...(parseResult.estimated_memory != null && {
+          estimated_memory: parseResult.estimated_memory,
         }),
       },
       {
@@ -664,7 +677,6 @@ export default function ImportModelDialog({
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogContent
-        onInteractOutside={e => e.preventDefault()}
         className={`flex max-h-[90vh] w-full max-w-[calc(100%-1rem)] flex-col overflow-hidden rounded-2xl border-none p-0 shadow-2xl max-sm:fixed max-sm:inset-0 max-sm:left-0 max-sm:top-0 max-sm:h-dvh max-sm:max-h-dvh max-sm:max-w-none max-sm:translate-x-0 max-sm:translate-y-0 max-sm:rounded-none sm:max-w-[1050px] ${
           screen === 'configure' ? 'sm:h-[90vh]' : ''
         }`}

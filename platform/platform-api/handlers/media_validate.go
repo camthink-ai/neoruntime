@@ -18,7 +18,11 @@ type StreamValidationRule struct {
 	AllowedCodecs          []string
 }
 
-var streamRules = map[string]StreamValidationRule{
+// builtinStreamRules is the compile-time rule table of the product's built-in
+// streams. It is never modified at run time: streamRules starts as a copy of
+// it and RegisterStreamRule / RemoveStreamRule keep every built-in entry
+// equal to its table rule (see those functions).
+var builtinStreamRules = map[string]StreamValidationRule{
 	"main": {
 		MinWidth: 64, MaxWidth: 4096,
 		MinHeight: 64, MaxHeight: 2160,
@@ -44,8 +48,22 @@ var streamRules = map[string]StreamValidationRule{
 		MinBitrate: 32000, MaxBitrate: 4000000,
 		MinFps: 1, MaxFps: 30,
 		MinGop: 1, MaxGop: 300,
-		AllowedCodecs: []string{"h264"},
+		AllowedCodecs: []string{"h264", "h265"},
 	},
+}
+
+// streamRules is the live rule table consulted by getRule: the built-in
+// entries plus a snapshot for every stream added through the stream-add API.
+var streamRules = copyRules(builtinStreamRules)
+
+// copyRules returns a shallow copy of a rule table. Rules are copied by
+// value; their AllowedCodecs slice is shared and never mutated.
+func copyRules(src map[string]StreamValidationRule) map[string]StreamValidationRule {
+	dst := make(map[string]StreamValidationRule, len(src))
+	for streamName, rule := range src {
+		dst[streamName] = rule
+	}
+	return dst
 }
 
 // defaultRule is used for dynamically added streams with unknown names.
@@ -68,12 +86,30 @@ func getRule(streamName string) StreamValidationRule {
 }
 
 // RegisterStreamRule adds a validation rule for a dynamically created stream.
+//
+// A built-in stream (main/sub/third) keeps its table rule instead of the
+// add-time snapshot: the snapshot only allows the codec the stream was
+// re-added with and caps width/height/fps at that request, so a remove + add
+// cycle silently re-locked H.265 on a stream whose table rule allows it
+// (measured on a bench unit 2026-11-30: sub and third re-added as h264,
+// every later h265 change rejected until platform-api restarted).
 func RegisterStreamRule(streamName string, rule StreamValidationRule) {
+	if builtin, ok := builtinStreamRules[streamName]; ok {
+		streamRules[streamName] = builtin
+		return
+	}
 	streamRules[streamName] = rule
 }
 
 // RemoveStreamRule removes a validation rule (e.g. when stream is deleted).
+// A built-in stream goes back to its table rule rather than to the
+// h264-only defaultRule, so a built-in stream that was deleted can be
+// re-enabled with any codec its table rule allows.
 func RemoveStreamRule(streamName string) {
+	if builtin, ok := builtinStreamRules[streamName]; ok {
+		streamRules[streamName] = builtin
+		return
+	}
 	delete(streamRules, streamName)
 }
 

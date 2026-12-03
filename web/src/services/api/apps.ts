@@ -7,7 +7,7 @@ export const appsApi = {
   list: () => request.get('/api/v1/apps', { silent: true } as any),
 
   // 获取应用详情
-  get: (appId: string) => request.get(`/api/v1/apps/${appId}`),
+  get: (appId: string, options?: { silent?: boolean }) => request.get(`/api/v1/apps/${appId}`, options),
 
   // 获取应用统计（静默请求，失败不显示错误提示）
   getStats: (appId: string) => request.get(`/api/v1/apps/${appId}/stats`, { silent: true } as any),
@@ -20,6 +20,12 @@ export const appsApi = {
 
   // 启动应用
   start: (appId: string) => request.post(`/api/v1/apps/${appId}/start`),
+
+  // 启动阶段复用 app-manager 的任务进度接口；任务 ID 在后端按应用固定。
+  getStartProgress: (appId: string) => request.get(
+      `/api/v1/apps/install-progress/${encodeURIComponent(`start-${appId}`)}`,
+      { silent: true } as any
+    ),
 
   // 停止应用
   stop: (appId: string, timeout?: number) => request.post(`/api/v1/apps/${appId}/stop`, null, { params: { timeout } }),

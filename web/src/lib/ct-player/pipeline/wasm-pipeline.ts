@@ -42,6 +42,7 @@ const MAX_CONSECUTIVE_DECODE_ERRORS = 60;
 
 export class WasmPipeline implements Pipeline {
   readonly tech = 'wasm';
+  private canvas: HTMLCanvasElement | null = null;
 
   private kernel: WasmKernelClient | null = null;
   private renderer: WebGLYuvRenderer | null = null;
@@ -81,6 +82,7 @@ export class WasmPipeline implements Pipeline {
       return;
     }
     this.ctx.render.useSurface('canvas');
+    this.canvas = canvas;
     this.renderer = new WebGLYuvRenderer(canvas, this.ctx.objectFit, rect => this.ctx.render.setContentRect(rect));
     if (!this.renderer.available) {
       this.renderer.destroy();
@@ -264,6 +266,7 @@ export class WasmPipeline implements Pipeline {
     if (this.renderer) {
       const started = performance.now();
       this.renderer.draw(new Uint8Array(yuv), width, height);
+      if (this.canvas) this.ctx.render.notifyFramePresented(this.canvas);
       if (arrival !== undefined) this.latency.record(arrival, performance.now());
       this.drawTiming.record(performance.now());
       this.renderTotalMs += performance.now() - started;
@@ -311,6 +314,7 @@ export class WasmPipeline implements Pipeline {
   }
 
   destroy(): void {
+    this.canvas = null;
     this.presenter?.clear();
     this.presenter = null;
     this.pacedPresenter?.clear();

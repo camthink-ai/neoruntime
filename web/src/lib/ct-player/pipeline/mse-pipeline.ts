@@ -151,7 +151,7 @@ export class MsePipeline implements Pipeline {
         }
         const muxer = new H264Muxer();
         this.muxer = muxer;
-        source.append(muxer.createInitSegment(this.sps, this.pps, dims.width, dims.height));
+        source.append(muxer.createInitSegment(this.sps, this.pps, dims.width, dims.height), { init: true });
         this.initialized = true;
       } else if (this.vps && this.sps && this.pps) {
         const built = createHevcInitSegment(this.vps, this.sps, this.pps);
@@ -167,7 +167,7 @@ export class MsePipeline implements Pipeline {
         }
         const muxer = new HevcMuxer();
         this.muxer = muxer;
-        source.append(built.segment);
+        source.append(built.segment, { init: true });
         this.initialized = true;
       }
     }
@@ -201,7 +201,7 @@ export class MsePipeline implements Pipeline {
     if (sample.length === 0) return;
     this.rememberArrival(timing.ptsRelative / 90);
     const segment = this.muxer.createMediaSegment(sample, frame.keyframe, timing.dts, timing.cto);
-    source.append(segment);
+    source.append(segment, { keyframe: frame.keyframe });
     this.statsData.framesOut += 1;
   }
 

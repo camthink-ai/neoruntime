@@ -27,6 +27,7 @@ import (
 
 	"aipc/platform/app-manager/manifest"
 	apppb "aipc/platform/app-manager/proto"
+	"aipc/platform/app-manager/stopbudget"
 	"aipc/platform/common/events"
 	"aipc/platform/common/logger"
 )
@@ -406,50 +407,55 @@ func (h *APIHandlers) StartApp(c *gin.Context) {
 		return
 	}
 
+	// Fire-and-poll: the backend creates a start-<appID> progress task and
+	// updates it through each phase (checking_image → restoring → pulling →
+	// creating_container → starting). Return 202 immediately so the nginx
+	// proxy_read_timeout (300s) never kills the connection while a large
+	// image recovery runs under the 10-minute ImageRecoveryBudget. The web
+	// polls GET /apps/install-progress/start-<appID> for real-time status.
 	client := apppb.NewAppManagerClient(h.grpcClients.AppManager)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), stopbudget.ForStartAPI())
+		defer cancel()
 
-	resp, err := client.StartApp(ctx, &apppb.StartRequest{
-		AppId: appID,
-	})
-	if err != nil {
-		if h.eventLogger != nil {
-			h.eventLogger.LogWithCodeAsync(
-				"app.crashed",
-				events.MessageParams{"app_id": appID, "error": err.Error()},
-				getUsernameFromContext(c),
-			)
-		}
-		Resp(c).FailMsg(CodeAppStartFailed, err.Error())
-		return
-	}
-
-	if !resp.Success {
-		if resp.Code == 404 {
-			Resp(c).FailMsg(CodeAppNotFound, resp.Message)
+		resp, err := client.StartApp(ctx, &apppb.StartRequest{
+			AppId: appID,
+		})
+		if err != nil {
+			if h.eventLogger != nil {
+				h.eventLogger.LogWithCodeAsync(
+					"app.crashed",
+					events.MessageParams{"app_id": appID, "error": err.Error()},
+					getUsernameFromContext(c),
+				)
+			}
 			return
 		}
-		if h.eventLogger != nil {
+
+		if !resp.Success && resp.Code != 404 {
+			if h.eventLogger != nil {
+				h.eventLogger.LogWithCodeAsync(
+					"app.crashed",
+					events.MessageParams{"app_id": appID, "reason": resp.Message},
+					getUsernameFromContext(c),
+				)
+			}
+			return
+		}
+
+		if resp.Success && h.eventLogger != nil {
 			h.eventLogger.LogWithCodeAsync(
-				"app.crashed",
-				events.MessageParams{"app_id": appID, "reason": resp.Message},
+				string(events.EventAppStarted),
+				events.MessageParams{"app_id": appID},
 				getUsernameFromContext(c),
 			)
 		}
-		Resp(c).FailMsg(CodeAppStartFailed, resp.Message)
-		return
-	}
+	}()
 
-	if h.eventLogger != nil {
-		h.eventLogger.LogWithCodeAsync(
-			string(events.EventAppStarted),
-			events.MessageParams{"app_id": appID},
-			getUsernameFromContext(c),
-		)
-	}
-
-	Resp(c).OK(gin.H{"message": resp.Message})
+	Resp(c).OK(gin.H{
+		"message": "Application start initiated",
+		"task_id": "start-" + appID,
+	})
 }
 
 func (h *APIHandlers) StopApp(c *gin.Context) {
@@ -464,16 +470,20 @@ func (h *APIHandlers) StopApp(c *gin.Context) {
 		return
 	}
 
-	// Parse timeout from query or body
-	timeoutSeconds := int32(30)
+	// Parse timeout from query or body. Default 10s graceful window (docker/
+	// containerd convention); the app-manager stop can additionally spend its
+	// force-kill phase budget, which the RPC context below must cover so the
+	// client receives the real outcome instead of a deadline error.
+	timeoutSeconds := int32(10)
 	if timeoutStr := c.Query("timeout"); timeoutStr != "" {
 		if parsed, err := strconv.ParseInt(timeoutStr, 10, 32); err == nil {
 			timeoutSeconds = int32(parsed)
 		}
 	}
+	timeoutSeconds = stopbudget.NormalizeGracefulTimeoutSeconds(timeoutSeconds)
 
 	client := apppb.NewAppManagerClient(h.grpcClients.AppManager)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutSeconds+5)*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), stopbudget.ForAPI(timeoutSeconds))
 	defer cancel()
 
 	resp, err := client.StopApp(ctx, &apppb.StopRequest{
@@ -517,16 +527,19 @@ func (h *APIHandlers) RestartApp(c *gin.Context) {
 		return
 	}
 
-	// Parse timeout from query
-	timeoutSeconds := int32(30)
+	// Parse timeout from query. Same default as StopApp (10s graceful window);
+	// the context covers the stop (graceful + force-kill budget) plus the
+	// start phase that follows in the same request.
+	timeoutSeconds := int32(10)
 	if timeoutStr := c.Query("timeout"); timeoutStr != "" {
 		if parsed, err := strconv.ParseInt(timeoutStr, 10, 32); err == nil {
 			timeoutSeconds = int32(parsed)
 		}
 	}
+	timeoutSeconds = stopbudget.NormalizeGracefulTimeoutSeconds(timeoutSeconds)
 
 	client := apppb.NewAppManagerClient(h.grpcClients.AppManager)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutSeconds+15)*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), stopbudget.ForRestartAPI(timeoutSeconds))
 	defer cancel()
 
 	// Stop the app

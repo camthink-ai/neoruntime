@@ -11,6 +11,9 @@
 #include "media/hal_osd.h"
 #include "media/hal_video_internal.h"
 
+#include "hailo15_feed_health.hpp"
+
+#include <atomic>
 #include <map>
 #include <condition_variable>
 #include <memory>
@@ -73,6 +76,11 @@ struct Hailo15MediaPriv
 
     uint64_t frame_seq{0};
     uint64_t packet_seq{0};
+    /** Encoded packets delivered per encoder stream id by the encoder output dispatch in
+     *  connect_encoders(). Monotonic for the life of the MediaLibrary instance; the light path
+     *  samples it to tell when a stream has produced its first frame after a geometry change.
+     *  Guarded by `mutex`. */
+    std::map<std::string, uint64_t> packets_out_by_stream;
 
     /**
      * Leaf lock guarding hm->video_ctx_list / hm->codec_ctx_list (+counts and
@@ -93,6 +101,21 @@ struct Hailo15MediaPriv
     std::map<std::string, std::pair<HalVideoFrameCallback, void *>> video_subscribers;
     std::map<std::string, std::pair<HalCodecFrameCallback, void *>> codec_packet_subscribers;
 
+    /** FROM_MEDIA packet callbacks currently running, per encoder id. The
+     *  dispatch lambda copies the subscriber under `mutex` and invokes it
+     *  AFTER unlocking, so hailo15_codec_unsubscribe() must wait the eid's
+     *  count back to zero before returning — a late callback would reach
+     *  the manager after it dropped the ctx's release-only bookkeeping and
+     *  leak the packet buffer. Counted per eid, not globally: unsubscribe
+     *  must only wait out ITS stream's callbacks; a sibling stream that is
+     *  actively producing (or wedged) must not turn an unrelated teardown
+     *  into a spurious timeout. Guarded by packet_cb_mu; dispatchers nest
+     *  mutex -> packet_cb_mu, the unsubscribe waiter takes packet_cb_mu
+     *  alone after releasing `mutex`, so the orderings never conflict. */
+    std::map<std::string, int> packet_cb_in_flight;
+    std::mutex packet_cb_mu;
+    std::condition_variable packet_cb_cv;
+
     /** Per-encoder OSD layout state for font-size rescaling on resolution/rotation changes. */
     std::map<std::string, OsdLayoutState> osd_layout_by_encoder;
 
@@ -101,16 +124,16 @@ struct Hailo15MediaPriv
      *  the profile and snapshot here; enable = convert the snapshot back into the profile.
      *  Keyed by encoder stream_id, then overlay id. Cleared by osd clear / layout changes. */
     std::map<std::string, std::map<std::string, HalOsdOverlay>> osd_disabled_by_stream;
+    /** Successful OSD ops, per stream - a clear counts also when it found nothing blended.
+     *  The light path reads it before the vendor call that drops a stream's overlays and
+     *  compares it when it puts them back, so that a change the app made in between - a
+     *  clear while the reconfigure was in progress, for instance - is not overwritten. */
+    std::map<std::string, uint64_t> osd_change_seq;
     /** Guards osd_disabled_by_stream AND serializes OSD ops (profile fetch -> mutate ->
      *  set_override_parameters runs entirely under this lock). Never held together with
      *  `mutex` — the existing discipline forbids holding `mutex` across MediaLibrary
      *  calls, and OSD ops never acquire `mutex`. */
     std::mutex osd_state_mu;
-
-    /** Patched encoder dimensions from camera-daemon overrides (stream_id → {width, height}).
-     *  Cached at init time so rotation swaps use the correct (patched) dimensions
-     *  instead of the sensor resolution stored in the medialib profile. */
-    std::map<std::string, std::pair<uint32_t, uint32_t>> encoder_patched_dims;
 
     /** Privacy mask original polygons in normalized space (unrotated/unflipped).
      *  Keyed by mask id; values are list of (x,y) points in [0..1]. */
@@ -119,6 +142,15 @@ struct Hailo15MediaPriv
     std::map<std::string, std::vector<std::pair<float, float>>> privacy_mask_last_display;
 
     bool callbacks_registered{false};
+
+    /* Timestamp of the last completed light-path reconfigure. Rapid
+     * consecutive vendor stop/start cycles (user clicking through resolution
+     * options) race dataflow threads still recovering from the previous
+     * teardown — the 2026-11-06 SEGV on 3 reconfigures in 6 seconds. The
+     * light path checks this and falls back to full reinit within the
+     * cooldown. Not thread-safe: written and read only from the HAL's
+     * serialized layout-op paths. */
+    std::chrono::steady_clock::time_point last_light_reconfigure_at{};
 
     /**
      * Frontend callback lifecycle barrier used during MediaLibrary teardown.
@@ -131,9 +163,27 @@ struct Hailo15MediaPriv
     bool callbacks_quiescing{false};
     uint32_t frontend_callbacks_inflight{0};
 
-    /* Diagnostics: per-stream counters for troubleshooting buffer pool exhaustion. */
-    std::map<std::string, size_t> enc_pkt_count;
-    std::map<std::string, size_t> feed_err_count;
+    /** Steady-clock ms until which the frontend bridge drops callbacks (0 = none). The light
+     *  path sets it after a geometry change under OSD and drains the callbacks in flight
+     *  before returning (see try_light_reconfigure), so the app's first steps after the call
+     *  run without callbacks arriving. Read lock-free by FrontendCallbackGuard; it expires by
+     *  itself, no thread is needed to clear it. */
+    std::atomic<int64_t> frontend_hold_until_ms{0};
+    /** Set with the hold: the first callback it drops is logged once. */
+    std::atomic<bool> frontend_hold_log_pending{false};
+
+    /* Auto-feed failure streaks, updated lock-free from GStreamer streaming
+     * threads. Entries are created once at frontend-connect time; afterwards
+     * only the atomics inside each entry mutate (see hailo15_feed_health.hpp).
+     * Keyed by frontend stream id ("sink0"...). Read via the
+     * HAL_MEDIA_OPS.get_feed_health trailing op.
+     *
+     * THREAD-SAFETY INVARIANT: the map's STRUCTURE (insert/erase) may only
+     * change while frontend callbacks are guaranteed stopped — i.e. inside
+     * connect, which runs before subscribe or after reinit teardown. Never
+     * insert entries from any other context: concurrent streaming threads
+     * run find() on this map without a lock. */
+    std::map<std::string, std::unique_ptr<Hailo15FeedHealth>> feed_health;
 
     /* Thermal throttling subscription (subscribe_throttling). Guarded by mutex. */
     HalThrottlingCallback throttling_cb{nullptr};

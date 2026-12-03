@@ -59,6 +59,7 @@ import ModelConfigEditor, {
 } from './import/ModelConfigEditor';
 import EffectiveConfigPanel from './import/EffectiveConfigPanel';
 import TensorTable from './TensorTable';
+import VariantBadge from './VariantBadge';
 
 interface ModelData {
   model_id: string;
@@ -252,6 +253,7 @@ export default function ModelDetailDialog({
   const hasNmsThreshold = hasNumber(nmsThreshold);
 
   const hasPostprocessSection =    hasNonEmptyString(mergedModel.output_mode)
+    || hasNonEmptyString(mergedModel.variant)
     || hasNumber(mergedModel.threshold)
     || hasNumber(mergedModel.max_detections)
     || hasNmsThreshold
@@ -476,14 +478,10 @@ export default function ModelDetailDialog({
                 <Badge variant="secondary" className="rounded-full">
                   {typeInfo.type}
                 </Badge>
-                {mergedModel.variant && (
-                  <Badge
-                    variant="outline"
-                    className="max-w-full rounded-full text-xs break-words whitespace-normal"
-                  >
-                    {mergedModel.variant}
-                  </Badge>
-                )}
+                <VariantBadge
+                  variant={mergedModel.variant}
+                  className="max-w-[240px]"
+                />
                 {mergedModel.output_mode && (
                   <Badge
                     variant={isRawMode ? 'outline' : 'secondary'}
@@ -520,12 +518,6 @@ export default function ModelDetailDialog({
                     Tag,
                     t('sys.ai_models.detail.model_type', '模型类型'),
                     mergedModel.model_type
-                  )}
-                {hasNonEmptyString(mergedModel.variant)
-                  && item(
-                    Tag,
-                    t('sys.ai_models.detail.variant', '变体'),
-                    mergedModel.variant
                   )}
                 {hasNonEmptyString(mergedModel.version)
                   && item(
@@ -608,18 +600,28 @@ export default function ModelDetailDialog({
                     t('sys.ai_models.detail.load_time', '加载时间'),
                     formatTimestamp(mergedModel.load_timestamp)
                   )}
-                {hasNumber(mergedModel.estimated_tops)
-                  && item(
-                    HardDrive,
-                    t('sys.ai_models.detail.estimated_tops', '预估算力'),
-                    `${mergedModel.estimated_tops}`
-                  )}
-                {hasNumber(mergedModel.estimated_memory)
-                  && item(
-                    HardDrive,
-                    t('sys.ai_models.detail.estimated_memory', '预估内存'),
-                    `${mergedModel.estimated_memory}`
-                  )}
+                {item(
+                  HardDrive,
+                  t('sys.ai_models.detail.estimated_tops', '预估算力'),
+                  hasNumber(mergedModel.estimated_tops)
+                    && mergedModel.estimated_tops > 0
+                    ? `${mergedModel.estimated_tops} TOPS`
+                    : t(
+                        'sys.ai_models.detail.estimate_unavailable',
+                        '暂不支持'
+                      )
+                )}
+                {item(
+                  HardDrive,
+                  t('sys.ai_models.detail.estimated_memory', '预估内存'),
+                  hasNumber(mergedModel.estimated_memory)
+                    && mergedModel.estimated_memory > 0
+                    ? `${mergedModel.estimated_memory} MiB`
+                    : t(
+                        'sys.ai_models.detail.estimate_unavailable',
+                        '暂不支持'
+                      )
+                )}
               </>
             )}
 
@@ -842,9 +844,6 @@ export default function ModelDetailDialog({
                   {t('sys.ai_models.detail.action_edit', '编辑')}
                 </Button>
               )}
-              <Button variant="outline" onClick={() => onOpenChange(false)}>
-                {t('common.close', '关闭')}
-              </Button>
             </>
           )}
         </div>
