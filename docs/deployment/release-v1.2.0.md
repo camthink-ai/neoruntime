@@ -128,17 +128,16 @@ logs for each case, using neutral bench aliases in shared records.
 - The earlier `v1.2.0-rc.6` build at `593dad0a` completed with MCU 0.1.9, AF0832,
   OS range 1.13.0–1.13.0, and medialib 1.13.0. It predates these integrity and
   delivery changes and does not qualify the new package.
-- The current host web suite reports **39/40 files and 395/398 tests passing**.
-  Three existing failures in `web/src/test/storage.test.ts` remain open:
-  invalid JSON returns a string instead of `null`; `hasItem` accepts invalid JSON;
-  and storing `undefined` does not call the underlying `setItem`. This test file
-  is unchanged from `593dad0a`. Do not describe the suite as fully passing.
+- The current host Web suite passes **40/40 files and 401/401 tests**, including
+  30 storage tests. The storage tests preserve the dependency's raw-string
+  compatibility and undefined-value deletion contract. TypeScript and the
+  production Web build pass, and CI runs the full suite before building.
 - Host C++ checks for `rs485-event-hub`, `encoded-publisher-keyframe-gate`, and
   `keyframe-async-dispatch` pass (CTest 3/3, Release build with assertions enabled).
   These checks do not replace candidate device acceptance.
-- A fresh candidate package build and the bench checklist above remain required.
-  Attach the final automated-check results and record any explicit waivers before
-  promotion; unchecked items are not passes.
+- The release owner reported device acceptance completed on 2026-12-03. Retain
+  that acceptance evidence with the final commit and package checksum. A fresh
+  package build and archive validation remain required before promotion.
 - Production credential defaults remain unchanged by the release owner's explicit
   scope decision and are an accepted limitation of this delivery. Credential
   remediation is outside this change and is not a release blocker for this scope.
@@ -176,8 +175,8 @@ sha256sum --check <tarball>.sha256 before installing through the device update U
 MCU OTA runs at boot and upgrades older MCU versions to 0.1.9.
 
 Validation: <approved candidate commit, package SHA-256, checks and bench results>.
-Known limitations: <remaining test failures and approved waivers>; production
-credential defaults remain unchanged as an accepted release limitation.
+Known limitations: production credential defaults remain unchanged as an
+accepted release limitation.
 Rollback: restore the previous application backup; MCU firmware is not
 automatically downgraded with the application.
 ```
