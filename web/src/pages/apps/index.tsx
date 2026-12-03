@@ -29,6 +29,7 @@ import AppDetailDialog from './components/AppDetailDialog';
 import ContainerLogsDialog from './components/ContainerLogsDialog';
 import ContainerTerminalDialog from './components/ContainerTerminalDialog';
 import { MarketplaceSkeleton } from './components/MarketplaceSkeleton';
+import { apiErrorText } from './lib/apiErrorText';
 import type { AppTemplate } from '@/services/types';
 
 export default function Apps() {
@@ -129,24 +130,25 @@ export default function Apps() {
   }, [detailDialogOpen, selectedApp?.id, sortedApps]);
 
   // Action handlers
-  const handleStart = (appOrId: AppTemplate | string) => {
+  const handleStart = async (appOrId: AppTemplate | string) => {
     const appId = typeof appOrId === 'string' ? appOrId : String(appOrId.id);
     setPendingActions(prev => new Set(prev).add(`start-${appId}`));
-    startMutation.mutate(appId, {
-      onSuccess: () => {
-        toast.success(t('sys.apps.message.start_success', '应用启动成功'));
-      },
-      onError: () => {
-        toast.error(t('sys.apps.message.start_failed', '应用启动失败'));
-      },
-      onSettled: () => {
-        setPendingActions(prev => {
-          const n = new Set(prev);
-          n.delete(`start-${appId}`);
-          return n;
-        });
-      },
-    });
+    try {
+      await startMutation.mutateAsync(appId);
+      toast.success(t('sys.apps.message.start_success', '应用启动成功'));
+    } catch (error) {
+      const detail = apiErrorText(error);
+      toast.error(
+        t('sys.apps.message.start_failed', '应用启动失败'),
+        detail ? { description: detail } : undefined
+      );
+    } finally {
+      setPendingActions(prev => {
+        const next = new Set(prev);
+        next.delete(`start-${appId}`);
+        return next;
+      });
+    }
   };
 
   const handleStop = (appOrId: AppTemplate | string) => {
@@ -241,6 +243,11 @@ export default function Apps() {
 
     setTerminalDialogOpen(true);
   };
+
+  // The dialog mirrors a start or restart that its card has in flight.
+  const isDetailStartPending = !!selectedApp
+    && (pendingActions.has(`start-${selectedApp.id}`)
+      || pendingActions.has(`restart-${selectedApp.id}`));
 
   if (isLoading) {
     return (
@@ -417,6 +424,7 @@ export default function Apps() {
         onOpenChange={handleDetailDialogClose}
         onRequestUninstall={handleRequestUninstall}
         isUninstalling={uninstallMutation.isPending}
+        isStartPending={isDetailStartPending}
       />
 
       <ImportAppDialog

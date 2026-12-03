@@ -167,6 +167,8 @@ interface AppDetailDialogProps {
   onOpenChange: (open: boolean) => void;
   onRequestUninstall?: (app: AppTemplate) => void;
   isUninstalling?: boolean;
+  /** A start or restart of this application is in flight elsewhere, for example on its card. */
+  isStartPending?: boolean;
 }
 
 export default function AppDetailDialog({
@@ -175,6 +177,7 @@ export default function AppDetailDialog({
   onOpenChange,
   onRequestUninstall,
   isUninstalling = false,
+  isStartPending = false,
 }: AppDetailDialogProps) {
   const { t, i18n } = useTranslation();
   const installMutation = useInstallApp();
@@ -183,8 +186,14 @@ export default function AppDetailDialog({
   const restartMutation = useRestartApp();
 
   const progressAppID = app?.id == null ? null : String(app.id);
-  const isStarting = startMutation.isPending || restartMutation.isPending;
-  const { data: startProgress } = useAppStartProgress(progressAppID, isStarting);
+  const startInFlight = startMutation.isPending || isStartPending;
+  const isStarting = startInFlight || restartMutation.isPending;
+  // A start publishes its progress through useStartApp. Only the
+  // synchronous restart needs the task polled here.
+  const { data: startProgress } = useAppStartProgress(
+    progressAppID,
+    restartMutation.isPending
+  );
 
   const isZh = i18n.language === 'zh' || i18n.language === 'zh-CN';
   const isInstalled = app?.state !== undefined;
@@ -392,9 +401,9 @@ export default function AppDetailDialog({
               <Button
                 variant="outline"
                 onClick={isRunning ? handleStop : handleStart}
-                disabled={startMutation.isPending || stopMutation.isPending}
+                disabled={startInFlight || stopMutation.isPending}
               >
-                {startMutation.isPending || stopMutation.isPending ? (
+                {startInFlight || stopMutation.isPending ? (
                   <Loader2 className="w-4 h-4 mr-2 animate-spin" />
                 ) : isRunning ? (
                   <Square className="w-4 h-4 mr-2" />
