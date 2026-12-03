@@ -1,7 +1,13 @@
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import {
+  useQuery,
+  useMutation,
+  useQueryClient,
+  type QueryClient,
+} from '@tanstack/react-query';
 import { appsApi } from '@/services/api';
 import i18n from '@/i18n/config';
 import type { WizardConfig, AppPermissions } from '@/services/types';
+import { runAppStart } from '@/pages/apps/lib/appStartOperation';
 
 export interface InstallProgress {
   task_id: string;
@@ -157,29 +163,89 @@ export const useUninstallApp = () => {
   });
 };
 
+/** The list endpoint returns a bare array, or `{ apps: [...] }` on older builds. */
+function findAppState(data: unknown, appId: string): string | undefined {
+  const wrapped = data as { apps?: unknown } | null;
+  const list = Array.isArray(data)
+    ? data
+    : Array.isArray(wrapped?.apps)
+      ? wrapped.apps
+      : [];
+  const entry = list.find(
+    item => (item as { id?: string } | null)?.id === appId
+  ) as { state?: string } | undefined;
+  return entry?.state;
+}
+
+/**
+ * Sends the start and follows its task until the application is running or
+ * the start has failed. Each running phase is published to the progress
+ * cache for the cards and the detail dialog to show.
+ */
+function followAppStart(
+  appId: string,
+  queryClient: QueryClient
+): Promise<InstallProgress> {
+  return runAppStart({
+    send: () => appsApi.start(appId),
+    fetchProgress: async () => {
+      try {
+        const response = await appsApi.getStartProgress(appId);
+        return (response?.data as InstallProgress | undefined) ?? null;
+      } catch (error) {
+        const response = error as {
+          status?: number;
+          data?: { code?: number };
+        } | null;
+        // Only a confirmed missing task means there is no progress yet.
+        // Transport and service failures must remain retryable reads.
+        if (response?.status === 404 || response?.data?.code === 4000) {
+          return null;
+        }
+        throw error;
+      }
+    },
+    fetchState: async () => {
+      const response = await appsApi.list().catch(() => null);
+      return findAppState(response?.data, appId);
+    },
+    onProgress: progress => {
+      queryClient.setQueryData(['app-start-progress', appId], progress);
+    },
+  });
+}
+
 export const useStartApp = () => {
   const queryClient = useQueryClient();
 
   return useMutation({
-    onMutate: appId => {
+    onMutate: (appId: string) => {
       queryClient.setQueryData(
         ['app-start-progress', appId],
         initialStartProgress(appId)
       );
     },
-    mutationFn: async (appId: string) => {
-      const response = await appsApi.start(appId);
-      return response.data;
-    },
-    onSuccess: (_, appId) => {
+    // The request only accepts the start. The mutation settles once the
+    // application is really running, or the start has failed, so callers
+    // report the outcome and refresh their lists at the right moment.
+    mutationFn: (appId: string) => followAppStart(appId, queryClient),
+    onSettled: (_data, _error, appId) => {
       queryClient.invalidateQueries({ queryKey: ['apps', appId] });
       queryClient.invalidateQueries({ queryKey: ['apps'] });
       queryClient.invalidateQueries({ queryKey: ['store', 'apps'] });
       queryClient.invalidateQueries({ queryKey: ['containers'] });
+      // The dashboard reads its application list from the platform stats.
+      queryClient.invalidateQueries({ queryKey: ['dashboard', 'platformStats'] });
     },
   });
 };
 
+/**
+ * Reads the start task. Start operations publish their phases through
+ * `useStartApp`, which already tells this start's task from the result of
+ * an earlier one; read those from the cache with `enabled` false. Polling
+ * serves the synchronous restart, whose request only returns at the end.
+ */
 export const useAppStartProgress = (
   appId: string | null | undefined,
   enabled: boolean
