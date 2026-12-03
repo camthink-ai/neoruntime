@@ -20,7 +20,8 @@ import { toast } from 'sonner';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { getAppWebUrl } from '@/pages/apps/lib/appWebUrl';
 import { translateStartProgress } from '@/pages/apps/lib/startProgressMessage';
-import { useAppStartProgress } from '@/hooks';
+import { useAppStartProgress, useStartApp } from '@/hooks';
+import { apiErrorText } from '@/pages/apps/lib/apiErrorText';
 
 interface AppsCardProps {
   stats: {
@@ -99,35 +100,10 @@ export default function AppsCard({ stats }: AppsCardProps) {
     statsById.set(appId, statsQueries[index]?.data ?? null);
   });
 
-  const startAppMutation = useMutation({
-    onMutate: (appId: string) => {
-      queryClient.setQueryData(['app-start-progress', appId], {
-        task_id: `start-${appId}`,
-        phase: 'checking_image',
-        percent: 0,
-        message: 'Checking application images...',
-        app_id: appId,
-        error: '',
-      });
-    },
-    mutationFn: (appId: string) => appsApi.start(appId),
-    onSuccess: () => {
-      queryClient.invalidateQueries({
-        queryKey: ['dashboard', 'platformStats'],
-      });
-      toast.success(t('sys.apps.message.start_success', '应用启动成功'));
-    },
-    onError: () => {
-      toast.error(t('sys.apps.message.start_failed', '应用启动失败'));
-    },
-    onSettled: (_data, _error, variables) => {
-      setPendingActions(prev => {
-        const next = new Set(prev);
-        next.delete(`start-${variables}`);
-        return next;
-      });
-    },
-  });
+  // Shared with the apps page: settles once the application is really
+  // running, and refreshes the platform stats (the source of the list
+  // above) at that point.
+  const startAppMutation = useStartApp();
 
   const stopAppMutation = useMutation({
     mutationFn: (appId: string) => appsApi.stop(appId),
@@ -149,9 +125,24 @@ export default function AppsCard({ stats }: AppsCardProps) {
     },
   });
 
-  const handleStart = (appId: string) => {
+  const handleStart = async (appId: string) => {
     setPendingActions(prev => new Set(prev).add(`start-${appId}`));
-    startAppMutation.mutate(appId);
+    try {
+      await startAppMutation.mutateAsync(appId);
+      toast.success(t('sys.apps.message.start_success', '应用启动成功'));
+    } catch (error) {
+      const detail = apiErrorText(error);
+      toast.error(
+        t('sys.apps.message.start_failed', '应用启动失败'),
+        detail ? { description: detail } : undefined
+      );
+    } finally {
+      setPendingActions(prev => {
+        const next = new Set(prev);
+        next.delete(`start-${appId}`);
+        return next;
+      });
+    }
   };
 
   const handleStop = (appId: string) => {
@@ -220,9 +211,11 @@ export default function AppsCard({ stats }: AppsCardProps) {
   }) {
     const isRunning = app.state === 'running';
     const isStarting = pendingActions.has(`start-${app.id}`);
+    // A start publishes its progress through useStartApp. There is no
+    // restart on this card, so nothing needs polling.
     const { data: startProgress } = useAppStartProgress(
       String(app.id),
-      isStarting
+      false
     );
     const isLoading =      pendingActions.has(`start-${app.id}`)
       || pendingActions.has(`stop-${app.id}`);
