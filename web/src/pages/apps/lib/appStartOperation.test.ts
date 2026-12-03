@@ -99,7 +99,6 @@ function setup(
     now: clock.now,
     pollMs: 250,
     statePollMs: 1000,
-    staleGraceMs: 10_000,
     timeoutMs: 60_000,
     ...overrides,
   });
@@ -238,47 +237,87 @@ describe('runAppStart', () => {
     await expect(promise).resolves.toMatchObject({ phase: 'complete' });
   });
 
-  it('takes an unchanged earlier failure as this start after the grace period', async () => {
-    const failed = task('error', 40, 'image demo:1.0.0 is unavailable');
-    const fetchProgress = progressReader().mockResolvedValue(failed);
-    const { promise, clock } = setup(fetchProgress);
-    const state = track(promise);
-
-    await runUntil(clock, 9000, state);
-    expect(state.settled).toBe(false);
-
-    await runUntil(clock, 12_000, state);
-    expect(state.settled).toBe(true);
-    await expect(promise).rejects.toMatchObject({
-      reason: 'error',
-      message: 'image demo:1.0.0 is unavailable',
-    });
-  });
-
-  it('fails when an unchanged "complete" is never backed by a running application', async () => {
+  it('waits for the full deadline when an unchanged completion cannot be confirmed', async () => {
     const fetchProgress = progressReader().mockResolvedValue(
       task('complete', 100)
     );
     const fetchState = vi.fn(async () => 'stopped');
-    const { promise, clock } = setup(fetchProgress, { fetchState });
+    const { promise, clock } = setup(fetchProgress, { fetchState, timeoutMs: 15_000 });
+    const state = track(promise);
 
-    await runUntil(clock, 12_000);
+    await runUntil(clock, 12_000, state);
+    expect(state.settled).toBe(false);
+    await runUntil(clock, 16_000, state);
 
-    await expect(promise).rejects.toMatchObject({ reason: 'not_running' });
+    await expect(promise).rejects.toMatchObject({ reason: 'timeout' });
     expect(fetchState.mock.calls.length).toBeGreaterThan(1);
   });
 
-  it('fails when the backend reports no start task', async () => {
+  it('waits for the full deadline when the backend reports no start task', async () => {
     const fetchProgress = progressReader().mockResolvedValue(null);
-    const { promise, clock } = setup(fetchProgress);
+    const { promise, clock } = setup(fetchProgress, { timeoutMs: 15_000 });
     const state = track(promise);
 
-    await runUntil(clock, 9000, state);
+    await runUntil(clock, 12_000, state);
     expect(state.settled).toBe(false);
 
-    await runUntil(clock, 12_000, state);
+    await runUntil(clock, 16_000, state);
     expect(state.settled).toBe(true);
-    await expect(promise).rejects.toMatchObject({ reason: 'not_reported' });
+    await expect(promise).rejects.toMatchObject({ reason: 'timeout' });
+  });
+
+  it.each(['missing', 'complete', 'error'])(
+    'follows a start queued for fifteen seconds with %s previous progress',
+    async previousPhase => {
+      const previous = previousPhase === 'missing' ? null : task(previousPhase, 100);
+      const fetchProgress = progressReader()
+        .mockResolvedValueOnce(previous)
+        .mockImplementation(async () => {
+          if (clock.time < 15_000) return previous;
+          return clock.time < 15_250
+            ? task('checking_image', 5)
+            : task('complete', 100);
+        });
+      const { promise, clock, onProgress } = setup(fetchProgress);
+      const state = track(promise);
+
+      await runUntil(clock, 12_000, state);
+      expect(state.settled).toBe(false);
+      await runUntil(clock, 16_000, state);
+
+      await expect(promise).resolves.toMatchObject({ phase: 'complete' });
+      expect(onProgress).toHaveBeenCalledWith(expect.objectContaining({ phase: 'checking_image' }));
+    }
+  );
+
+  it.each(['missing', 'complete', 'error'])(
+    'reports the new failure after waiting behind %s previous progress',
+    async previousPhase => {
+      const previous = previousPhase === 'missing' ? null : task(previousPhase, 100, 'old error');
+      const fetchProgress = progressReader()
+        .mockResolvedValueOnce(previous)
+        .mockImplementation(async () => {
+          if (clock.time < 15_000) return previous;
+          return clock.time < 15_250
+            ? task('checking_image', 5)
+            : task('error', 5, 'new start failed');
+        });
+      const { promise, clock } = setup(fetchProgress);
+      const state = track(promise);
+
+      await runUntil(clock, 12_000, state);
+      expect(state.settled).toBe(false);
+      await runUntil(clock, 16_000, state);
+
+      await expect(promise).rejects.toMatchObject({ reason: 'error', message: 'new start failed' });
+    }
+  );
+
+  it('times out an unchanged earlier failure instead of reporting it as this start', async () => {
+    const fetchProgress = progressReader().mockResolvedValue(task('error', 100, 'old failure'));
+    const { promise } = setup(fetchProgress, { timeoutMs: 15_000 });
+
+    await expect(promise).rejects.toMatchObject({ reason: 'timeout' });
   });
 
   it('times out when the start never finishes', async () => {

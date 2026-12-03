@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   Dialog,
@@ -167,8 +168,12 @@ interface AppDetailDialogProps {
   onOpenChange: (open: boolean) => void;
   onRequestUninstall?: (app: AppTemplate) => void;
   isUninstalling?: boolean;
-  /** A start or restart of this application is in flight elsewhere, for example on its card. */
+  /** Lifecycle actions shared with the parent application's cards. */
+  onStart?: (app: AppTemplate) => void | Promise<void>;
+  onRestart?: (app: AppTemplate) => void | Promise<void>;
+  /** Pending actions for the currently selected application. */
   isStartPending?: boolean;
+  isRestartPending?: boolean;
 }
 
 export default function AppDetailDialog({
@@ -176,23 +181,29 @@ export default function AppDetailDialog({
   open,
   onOpenChange,
   onRequestUninstall,
+  onStart,
+  onRestart,
   isUninstalling = false,
   isStartPending = false,
+  isRestartPending = false,
 }: AppDetailDialogProps) {
   const { t, i18n } = useTranslation();
   const installMutation = useInstallApp();
   const startMutation = useStartApp();
   const stopMutation = useStopApp();
   const restartMutation = useRestartApp();
+  const [localPendingActions, setLocalPendingActions] = useState<Set<string>>(new Set());
 
   const progressAppID = app?.id == null ? null : String(app.id);
-  const startInFlight = startMutation.isPending || isStartPending;
-  const isStarting = startInFlight || restartMutation.isPending;
+  const startInFlight = isStartPending || localPendingActions.has(`start-${progressAppID}`);
+  const restartInFlight = isRestartPending || localPendingActions.has(`restart-${progressAppID}`);
+  const stopInFlight = stopMutation.isPending && stopMutation.variables === progressAppID;
+  const isStarting = startInFlight || restartInFlight;
   // A start publishes its progress through useStartApp. Only the
   // synchronous restart needs the task polled here.
   const { data: startProgress } = useAppStartProgress(
     progressAppID,
-    restartMutation.isPending
+    restartInFlight
   );
 
   const isZh = i18n.language === 'zh' || i18n.language === 'zh-CN';
@@ -224,11 +235,25 @@ export default function AppDetailDialog({
     });
   };
 
-  const handleStart = () => {
-    startMutation.mutate(String(app.id), {
-      onSuccess: () => toast.success(t('sys.apps.message.start_success', '应用启动成功')),
-      onError: error => notifyError(t('sys.apps.message.start_failed', '应用启动失败'), error),
-    });
+  const handleStart = async () => {
+    if (onStart) {
+      await onStart(app);
+      return;
+    }
+    const appId = String(app.id);
+    setLocalPendingActions(prev => new Set(prev).add(`start-${appId}`));
+    try {
+      await startMutation.mutateAsync(appId);
+      toast.success(t('sys.apps.message.start_success', '应用启动成功'));
+    } catch (error) {
+      notifyError(t('sys.apps.message.start_failed', '应用启动失败'), error);
+    } finally {
+      setLocalPendingActions(prev => {
+        const next = new Set(prev);
+        next.delete(`start-${appId}`);
+        return next;
+      });
+    }
   };
 
   const handleStop = () => {
@@ -238,11 +263,25 @@ export default function AppDetailDialog({
     });
   };
 
-  const handleRestart = () => {
-    restartMutation.mutate(String(app.id), {
-      onSuccess: () => toast.success(t('sys.apps.message.restart_success', '应用重启成功')),
-      onError: error => notifyError(t('sys.apps.message.restart_failed', '应用重启失败'), error),
-    });
+  const handleRestart = async () => {
+    if (onRestart) {
+      await onRestart(app);
+      return;
+    }
+    const appId = String(app.id);
+    setLocalPendingActions(prev => new Set(prev).add(`restart-${appId}`));
+    try {
+      await restartMutation.mutateAsync(appId);
+      toast.success(t('sys.apps.message.restart_success', '应用重启成功'));
+    } catch (error) {
+      notifyError(t('sys.apps.message.restart_failed', '应用重启失败'), error);
+    } finally {
+      setLocalPendingActions(prev => {
+        const next = new Set(prev);
+        next.delete(`restart-${appId}`);
+        return next;
+      });
+    }
   };
 
   const handleUninstall = () => {
@@ -401,9 +440,9 @@ export default function AppDetailDialog({
               <Button
                 variant="outline"
                 onClick={isRunning ? handleStop : handleStart}
-                disabled={startInFlight || stopMutation.isPending}
+                disabled={isStarting || stopInFlight}
               >
-                {startInFlight || stopMutation.isPending ? (
+                {isStarting || stopInFlight ? (
                   <Loader2 className="w-4 h-4 mr-2 animate-spin" />
                 ) : isRunning ? (
                   <Square className="w-4 h-4 mr-2" />
@@ -418,9 +457,9 @@ export default function AppDetailDialog({
                 <Button
                   variant="outline"
                   onClick={handleRestart}
-                  disabled={restartMutation.isPending}
+                  disabled={isStarting || stopInFlight}
                 >
-                  {restartMutation.isPending ? (
+                  {restartInFlight ? (
                     <Loader2 className="w-4 h-4 mr-2 animate-spin" />
                   ) : (
                     <RotateCw className="w-4 h-4 mr-2" />

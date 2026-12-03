@@ -163,20 +163,6 @@ export const useUninstallApp = () => {
   });
 };
 
-/** The list endpoint returns a bare array, or `{ apps: [...] }` on older builds. */
-function findAppState(data: unknown, appId: string): string | undefined {
-  const wrapped = data as { apps?: unknown } | null;
-  const list = Array.isArray(data)
-    ? data
-    : Array.isArray(wrapped?.apps)
-      ? wrapped.apps
-      : [];
-  const entry = list.find(
-    item => (item as { id?: string } | null)?.id === appId
-  ) as { state?: string } | undefined;
-  return entry?.state;
-}
-
 /**
  * Sends the start and follows its task until the application is running or
  * the start has failed. Each running phase is published to the progress
@@ -206,8 +192,11 @@ function followAppStart(
       }
     },
     fetchState: async () => {
-      const response = await appsApi.list().catch(() => null);
-      return findAppState(response?.data, appId);
+      // The detail endpoint returns the registry state used by StartApp.
+      // ListApps can misreport multi-container apps as stopped because it
+      // probes the single-container ID instead of the registered main ID.
+      const response = await appsApi.get(appId, { silent: true }).catch(() => null);
+      return (response?.data as { state?: string } | undefined)?.state;
     },
     onProgress: progress => {
       queryClient.setQueryData(['app-start-progress', appId], progress);

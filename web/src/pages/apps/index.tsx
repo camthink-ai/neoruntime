@@ -171,24 +171,25 @@ export default function Apps() {
     });
   };
 
-  const handleRestart = (appOrId: AppTemplate | string) => {
+  const handleRestart = async (appOrId: AppTemplate | string) => {
     const appId = typeof appOrId === 'string' ? appOrId : String(appOrId.id);
     setPendingActions(prev => new Set(prev).add(`restart-${appId}`));
-    restartMutation.mutate(appId, {
-      onSuccess: () => {
-        toast.success(t('sys.apps.message.restart_success', '应用重启成功'));
-      },
-      onError: () => {
-        toast.error(t('sys.apps.message.restart_failed', '应用重启失败'));
-      },
-      onSettled: () => {
-        setPendingActions(prev => {
-          const n = new Set(prev);
-          n.delete(`restart-${appId}`);
-          return n;
-        });
-      },
-    });
+    try {
+      await restartMutation.mutateAsync(appId);
+      toast.success(t('sys.apps.message.restart_success', '应用重启成功'));
+    } catch (error) {
+      const detail = apiErrorText(error);
+      toast.error(
+        t('sys.apps.message.restart_failed', '应用重启失败'),
+        detail ? { description: detail } : undefined
+      );
+    } finally {
+      setPendingActions(prev => {
+        const next = new Set(prev);
+        next.delete(`restart-${appId}`);
+        return next;
+      });
+    }
   };
 
   const handleRequestUninstall = (app: AppTemplate) => {
@@ -244,10 +245,11 @@ export default function Apps() {
     setTerminalDialogOpen(true);
   };
 
-  // The dialog mirrors a start or restart that its card has in flight.
+  // Cards and the detail dialog share pending state for each application.
   const isDetailStartPending = !!selectedApp
-    && (pendingActions.has(`start-${selectedApp.id}`)
-      || pendingActions.has(`restart-${selectedApp.id}`));
+    && pendingActions.has(`start-${selectedApp.id}`);
+  const isDetailRestartPending = !!selectedApp
+    && pendingActions.has(`restart-${selectedApp.id}`);
 
   if (isLoading) {
     return (
@@ -423,8 +425,11 @@ export default function Apps() {
         open={detailDialogOpen}
         onOpenChange={handleDetailDialogClose}
         onRequestUninstall={handleRequestUninstall}
+        onStart={handleStart}
+        onRestart={handleRestart}
         isUninstalling={uninstallMutation.isPending}
         isStartPending={isDetailStartPending}
+        isRestartPending={isDetailRestartPending}
       />
 
       <ImportAppDialog
