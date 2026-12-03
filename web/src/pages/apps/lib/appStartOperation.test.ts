@@ -332,6 +332,105 @@ describe('runAppStart', () => {
     expect(fetchProgress.mock.calls.length).toBeGreaterThan(5);
   });
 
+  it('reads a completed task after waking beyond the deadline', async () => {
+    let time = 0;
+    const fetchProgress = progressReader()
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(task('restoring_image', 20))
+      .mockResolvedValueOnce(task('complete', 100));
+    const { promise } = setup(fetchProgress, {
+      timeoutMs: 15_000,
+      now: () => CLOCK_START_MS + time,
+      sleep: async () => { time += 20_000; },
+    });
+
+    await expect(promise).resolves.toMatchObject({ phase: 'complete' });
+    expect(time).toBeGreaterThan(15_000);
+    expect(fetchProgress).toHaveBeenCalledTimes(3);
+  });
+
+  it('confirms an unchanged completion from current state after waking beyond the deadline', async () => {
+    let time = 0;
+    const fetchProgress = progressReader().mockResolvedValue(task('complete', 100));
+    const fetchState = vi.fn(async () => (time < 15_000 ? 'stopped' : 'running'));
+    const { promise } = setup(fetchProgress, {
+      fetchState,
+      timeoutMs: 15_000,
+      now: () => CLOCK_START_MS + time,
+      sleep: async () => { time += 20_000; },
+    });
+
+    await expect(promise).resolves.toMatchObject({ phase: 'complete' });
+    expect(fetchState).toHaveBeenCalledTimes(2);
+  });
+
+  it('reports a new backend failure instead of a generic timeout after waking', async () => {
+    let time = 0;
+    const fetchProgress = progressReader()
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(task('restoring_image', 20))
+      .mockResolvedValueOnce(task('error', 20, 'image recovery failed'));
+    const { promise } = setup(fetchProgress, {
+      timeoutMs: 15_000,
+      now: () => CLOCK_START_MS + time,
+      sleep: async () => { time += 20_000; },
+    });
+
+    await expect(promise).rejects.toMatchObject({ reason: 'error', message: 'image recovery failed' });
+    expect(fetchProgress).toHaveBeenCalledTimes(3);
+  });
+
+  it('refreshes state at the deadline even inside the normal state-poll interval', async () => {
+    let time = 0;
+    const fetchProgress = progressReader().mockResolvedValue(task('complete', 100));
+    const fetchState = vi.fn(async () => (time < 500 ? 'stopped' : 'running'));
+    const { promise } = setup(fetchProgress, {
+      fetchState,
+      timeoutMs: 500,
+      statePollMs: 1000,
+      now: () => CLOCK_START_MS + time,
+      sleep: async () => { time += 600; },
+    });
+
+    await expect(promise).resolves.toMatchObject({ phase: 'complete' });
+    expect(fetchState).toHaveBeenCalledTimes(2);
+  });
+
+  it('uses the time after a slow progress read to force the final state check', async () => {
+    let time = 0;
+    const done = task('complete', 100);
+    const fetchProgress = progressReader()
+      .mockResolvedValueOnce(done)
+      .mockResolvedValueOnce(done)
+      .mockImplementation(async () => { time += 300; return done; });
+    const fetchState = vi.fn(async () => (time < 500 ? 'stopped' : 'running'));
+    const { promise } = setup(fetchProgress, {
+      fetchState,
+      timeoutMs: 500,
+      statePollMs: 1000,
+      now: () => CLOCK_START_MS + time,
+      sleep: async ms => { time += ms; },
+    });
+
+    await expect(promise).resolves.toMatchObject({ phase: 'complete' });
+    expect(fetchState).toHaveBeenCalledTimes(2);
+  });
+
+  it('times out after a final read still reports an unfinished task on wake', async () => {
+    let time = 0;
+    const fetchProgress = progressReader()
+      .mockResolvedValueOnce(null)
+      .mockResolvedValue(task('restoring_image', 20));
+    const { promise } = setup(fetchProgress, {
+      timeoutMs: 15_000,
+      now: () => CLOCK_START_MS + time,
+      sleep: async () => { time += 20_000; },
+    });
+
+    await expect(promise).rejects.toMatchObject({ reason: 'timeout' });
+    expect(fetchProgress).toHaveBeenCalledTimes(3);
+  });
+
   it('keeps polling through transient read errors', async () => {
     const fetchProgress = progressReader()
       .mockResolvedValueOnce(null)

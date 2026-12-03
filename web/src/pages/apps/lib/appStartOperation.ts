@@ -99,6 +99,7 @@ function sleepReal(ms: number): Promise<void> {
 interface EarlierResultRules {
   fetchState: AppStartOperationOptions['fetchState'];
   statePollMs: number;
+  forceStateRead: boolean;
 }
 
 /**
@@ -115,7 +116,7 @@ async function acceptEarlierResult(
   rules: EarlierResultRules
 ): Promise<boolean> {
   if (progress.phase === 'complete') {
-    if (elapsed - watch.checkedStateAt >= rules.statePollMs) {
+    if (rules.forceStateRead || elapsed - watch.checkedStateAt >= rules.statePollMs) {
       watch.appState = await readSafely(rules.fetchState, undefined);
       watch.checkedStateAt = elapsed;
     }
@@ -167,14 +168,8 @@ export async function runAppStart(
 
   /* eslint-disable no-await-in-loop -- polling is sequential by design */
   for (;;) {
-    const elapsed = now() - startedAt;
-    if (elapsed >= timeoutMs) {
-      throw new AppStartError(
-        'timeout',
-        `Application start did not finish within ${Math.round(timeoutMs / 1000)} seconds`
-      );
-    }
-
+    // A suspended tab may wake after the deadline even though the backend
+    // has already finished. Read its latest result before timing out.
     const progress = await readSafely(fetchProgress, undefined);
 
     if (progress && isTerminalStartPhase(progress.phase)) {
@@ -187,14 +182,23 @@ export async function runAppStart(
       // The first readable result becomes the baseline when the preflight
       // read failed, so a later change can still identify the new task.
       if (earlier === undefined) earlier = progress;
+      const elapsed = now() - startedAt;
       const accepted = await acceptEarlierResult(progress, elapsed, watch, {
         fetchState,
         statePollMs,
+        forceStateRead: elapsed >= timeoutMs,
       });
       if (accepted) return progress;
     } else if (progress) {
       watch.sawChange = true;
       onProgress?.(progress);
+    }
+
+    if (now() - startedAt >= timeoutMs) {
+      throw new AppStartError(
+        'timeout',
+        `Application start did not finish within ${Math.round(timeoutMs / 1000)} seconds`
+      );
     }
 
     await sleep(pollMs);
