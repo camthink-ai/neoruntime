@@ -3,7 +3,7 @@
 Open-source edge AI runtime for smart cameras and edge devices.
 
 [![CI](https://github.com/camthink-ai/neoruntime/actions/workflows/ci.yml/badge.svg)](https://github.com/camthink-ai/neoruntime/actions/workflows/ci.yml)
-[![Release Package](https://github.com/camthink-ai/neoruntime/actions/workflows/release.yml/badge.svg)](https://github.com/camthink-ai/neoruntime/actions/workflows/release.yml)
+[![Release Package](https://github.com/camthink-ai/neoruntime/actions/workflows/release.yml/badge.svg?event=push)](https://github.com/camthink-ai/neoruntime/actions/workflows/release.yml?query=event%3Apush)
 [![Latest Release](https://img.shields.io/github/v/release/camthink-ai/neoruntime?display_name=tag&sort=semver)](https://github.com/camthink-ai/neoruntime/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
